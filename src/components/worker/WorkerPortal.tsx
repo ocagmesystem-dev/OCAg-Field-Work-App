@@ -85,6 +85,7 @@ interface WorkerPortalProps {
   isAdminUser: boolean;
   adminRole?: AdminRole | null;
   adminOffice?: string | null;
+  isOfflineSession?: boolean;
   workerProfile: WorkerProfile | null;
   onProfileChange: (profile: WorkerProfile) => void;
   onOpenAdminPortal: () => void;
@@ -112,6 +113,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   isAdminUser,
   adminRole,
   adminOffice,
+  isOfflineSession = false,
   workerProfile,
   onProfileChange,
   onOpenAdminPortal,
@@ -208,7 +210,12 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       setCloudActivities(cached);
       setLoadingActivities(false);
     } else {
-      setLoadingActivities(true);
+      setLoadingActivities(!isOfflineSession);
+    }
+
+    if (isOfflineSession || !auth.currentUser) {
+      setLoadingActivities(false);
+      return;
     }
 
     const q = query(
@@ -245,7 +252,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       }
     );
     return unsub;
-  }, [uid, workerProfile]);
+  }, [uid, workerProfile, isOfflineSession]);
 
   // Subscribe to worker's Field Work Plans in Firestore
   useEffect(() => {
@@ -257,6 +264,10 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       setCloudPlans(cached);
     }
     setPendingPlans(getPendingPlans(uid));
+
+    if (isOfflineSession || !auth.currentUser) {
+      return;
+    }
 
     const plansQuery = query(
       collection(db, 'field_work_plans'),
@@ -287,7 +298,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       }
     );
     return unsubPlans;
-  }, [uid, workerProfile]);
+  }, [uid, workerProfile, isOfflineSession]);
 
   // Automatic Upload Engine when internet is connected
   const syncPendingQueue = useCallback(async () => {

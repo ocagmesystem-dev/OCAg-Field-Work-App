@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
-import { Loader2 } from 'lucide-react';
-import { signInWithGoogle } from '../lib/firebase';
+import { ExternalLink, Loader2 } from 'lucide-react';
+import {
+  formatFirebaseAuthError,
+  signInWithGoogle,
+  signInWithGoogleRedirect,
+} from '../lib/firebase';
 import { PWAInstallButton } from './shared/PWAInstallButton';
 
 interface AuthGateProps {
@@ -325,6 +329,10 @@ const OPERATIONS_STEPS = [
   },
 ];
 
+const BASE_URL = (import.meta.env.BASE_URL || '/').endsWith('/')
+  ? import.meta.env.BASE_URL || '/'
+  : `${import.meta.env.BASE_URL}/`;
+
 export const AuthGate: React.FC<AuthGateProps> = ({
   requestedAdminRoute,
   onSelectPortalPreference,
@@ -334,14 +342,26 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     null
   );
   const [errorMsg, setErrorMsg] = useState('');
+  const [offerNewTab, setOfferNewTab] = useState(false);
   const [demoOnline, setDemoOnline] = useState(true);
   const [demoCount, setDemoCount] = useState(0);
   const [demoQueue, setDemoQueue] = useState<DemoQueueItem[]>([]);
 
   const signingIn = signingInTarget !== null;
 
+  const isInIframe =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
   const handleSignIn = async (targetPortal: 'worker' | 'admin') => {
     setErrorMsg('');
+    setOfferNewTab(false);
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setErrorMsg(
         'An internet connection is needed for first-time Google Sign-In. Once signed in, field visits can be logged offline.'
@@ -350,15 +370,40 @@ export const AuthGate: React.FC<AuthGateProps> = ({
     }
 
     setSigningInTarget(targetPortal);
-    onSelectPortalPreference(targetPortal);
     try {
       await signInWithGoogle();
+      onSelectPortalPreference(targetPortal);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Google sign-in was cancelled or blocked.'
-      );
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code).toLowerCase()
+          : '';
+      const isPopupBlocked =
+        code.includes('popup-blocked') ||
+        code.includes('operation-not-supported-in-this-environment');
+
+      if (isPopupBlocked && !isInIframe) {
+        try {
+          await signInWithGoogleRedirect(targetPortal);
+          return;
+        } catch (redirectErr) {
+          setErrorMsg(formatFirebaseAuthError(redirectErr));
+          return;
+        }
+      }
+
+      if (
+        isInIframe &&
+        (isPopupBlocked ||
+          code.includes('popup-closed-by-user') ||
+          code.includes('cancelled-popup-request') ||
+          code.includes('unauthorized-domain'))
+      ) {
+        setOfferNewTab(true);
+      }
+
+      setErrorMsg(formatFirebaseAuthError(err));
+    } finally {
       setSigningInTarget(null);
     }
   };
@@ -382,10 +427,52 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
   return (
     <div className="min-h-screen font-landing-sans bg-[#f5f7f2] dark:bg-[#0d1a14] text-[#10231b] dark:text-[#e8f1ea] leading-[1.6]">
-      <header className="relative min-h-screen min-h-[100svh] text-white flex flex-col bg-[linear-gradient(180deg,rgba(7,36,26,0.9)_0%,rgba(7,36,26,0.8)_55%,rgba(7,36,26,0.6)_100%),url('/hero-bg.jpg')] lg:bg-[linear-gradient(95deg,rgba(7,36,26,0.94)_0%,rgba(7,36,26,0.82)_38%,rgba(7,36,26,0.25)_72%,rgba(7,36,26,0.1)_100%),url('/hero-bg.jpg')] bg-[position:30%_center] lg:bg-center bg-cover bg-no-repeat">
+      {errorMsg && (
+        <div
+          role="alert"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[min(94vw,680px)] rounded-2xl border border-red-300/60 bg-red-950/95 backdrop-blur-md px-4 py-3 text-xs sm:text-sm text-red-50 shadow-xl flex flex-wrap items-center justify-between gap-3"
+        >
+          <span className="flex-1 min-w-[200px] leading-snug">{errorMsg}</span>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {offerNewTab && typeof window !== 'undefined' && (
+              <a
+                href={window.location.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#f2b632] text-[#10231b] text-xs font-bold hover:bg-[#ffc94d] no-underline"
+              >
+                Open in New Tab
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMsg('');
+                setOfferNewTab(false);
+              }}
+              className="text-xs font-semibold text-red-200 hover:text-white underline cursor-pointer bg-transparent border-0 p-1"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      <header className="relative min-h-screen min-h-[100svh] text-white flex flex-col overflow-hidden bg-[#07241a]">
+        <img
+          src={`${BASE_URL}hero-bg.jpg`}
+          alt=""
+          aria-hidden="true"
+          className="absolute inset-0 w-full h-full object-cover object-[30%_center] lg:object-center pointer-events-none select-none"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 pointer-events-none bg-[linear-gradient(180deg,rgba(7,36,26,0.9)_0%,rgba(7,36,26,0.8)_55%,rgba(7,36,26,0.6)_100%)] lg:bg-[linear-gradient(95deg,rgba(7,36,26,0.94)_0%,rgba(7,36,26,0.82)_38%,rgba(7,36,26,0.25)_72%,rgba(7,36,26,0.1)_100%)]"
+        />
         <nav
           aria-label="Main"
-          className="flex items-center gap-7 py-[18px] px-[clamp(20px,5vw,64px)]"
+          className="relative z-10 flex items-center gap-7 py-[18px] px-[clamp(20px,5vw,64px)]"
         >
           <a
             href="#top"
@@ -453,7 +540,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
 
         <div
           id="top"
-          className="flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] gap-12 items-end pt-[clamp(24px,6vh,72px)] px-[clamp(20px,5vw,64px)] pb-[clamp(48px,9vh,96px)] max-w-[1360px] w-full mx-auto"
+          className="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] gap-12 items-end pt-[clamp(24px,6vh,72px)] px-[clamp(20px,5vw,64px)] pb-[clamp(48px,9vh,96px)] max-w-[1360px] w-full mx-auto"
         >
           <div>
             <p className="font-semibold text-[#f2b632] m-0 mb-4">
@@ -804,31 +891,44 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         </section>
 
         <section className="pt-0 pb-[clamp(56px,9vw,112px)] px-[clamp(20px,5vw,64px)] max-w-[1360px] mx-auto">
-          <div className="bg-[#0c3b2b] text-white rounded-[28px] p-[clamp(32px,6vw,72px)] flex flex-wrap gap-6 items-center justify-between">
-            <h2 className="font-landing-display text-[clamp(1.8rem,4vw,3rem)] leading-[1.08] m-0 max-w-[18ch]">
-              Ready for your next field visit?
-            </h2>
-            <div className="flex flex-wrap items-center gap-5">
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={() => handleSignIn('worker')}
-                className="inline-flex items-center justify-center gap-2 px-[24px] py-[13px] rounded-full font-semibold border-2 border-transparent text-base bg-[#f2b632] text-[#10231b] hover:bg-[#ffc94d] disabled:opacity-60 transition-colors cursor-pointer focus-visible:outline-3 focus-visible:outline-[#f2b632] focus-visible:outline-offset-[3px]"
-              >
-                {signingInTarget === 'worker' && (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                )}
-                Register / Sign in as Field Worker
-              </button>
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={() => handleSignIn('admin')}
-                className="inline-flex items-center gap-2 text-[0.95rem] text-[#cfe0d5] underline underline-offset-4 hover:text-white disabled:opacity-60 cursor-pointer bg-transparent border-0 p-0 focus-visible:outline-3 focus-visible:outline-[#f2b632] focus-visible:outline-offset-[3px]"
-              >
-                Admin web portal
-              </button>
+          <div className="bg-[#0c3b2b] text-white rounded-[28px] p-[clamp(32px,6vw,72px)] space-y-5">
+            <div className="flex flex-wrap gap-6 items-center justify-between">
+              <h2 className="font-landing-display text-[clamp(1.8rem,4vw,3rem)] leading-[1.08] m-0 max-w-[18ch]">
+                Ready for your next field visit?
+              </h2>
+              <div className="flex flex-wrap items-center gap-5">
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => handleSignIn('worker')}
+                  className="inline-flex items-center justify-center gap-2 px-[24px] py-[13px] rounded-full font-semibold border-2 border-transparent text-base bg-[#f2b632] text-[#10231b] hover:bg-[#ffc94d] disabled:opacity-60 transition-colors cursor-pointer focus-visible:outline-3 focus-visible:outline-[#f2b632] focus-visible:outline-offset-[3px]"
+                >
+                  {signingInTarget === 'worker' && (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  )}
+                  Register / Sign in as Field Worker
+                </button>
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={() => handleSignIn('admin')}
+                  className="inline-flex items-center gap-2 text-[0.95rem] text-[#cfe0d5] underline underline-offset-4 hover:text-white disabled:opacity-60 cursor-pointer bg-transparent border-0 p-0 focus-visible:outline-3 focus-visible:outline-[#f2b632] focus-visible:outline-offset-[3px]"
+                >
+                  {signingInTarget === 'admin' && (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  )}
+                  Admin web portal
+                </button>
+              </div>
             </div>
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-2xl border border-red-300/40 bg-red-950/75 px-4 py-3 text-sm text-red-100"
+              >
+                {errorMsg}
+              </div>
+            )}
           </div>
         </section>
       </main>
@@ -840,7 +940,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
         </span>
         <nav aria-label="Legal" className="flex items-center gap-5">
           <a
-            href="/privacy"
+            href={`${BASE_URL}privacy`}
             onClick={(e) => {
               if (onNavigate) {
                 e.preventDefault();
@@ -852,7 +952,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({
             Privacy Policy
           </a>
           <a
-            href="/terms"
+            href={`${BASE_URL}terms`}
             onClick={(e) => {
               if (onNavigate) {
                 e.preventDefault();

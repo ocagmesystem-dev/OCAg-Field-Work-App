@@ -1003,7 +1003,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         <div>
           <div className="px-5 py-5 border-b border-[#18592A] flex items-center gap-3">
             <img
-              src="/logo.png"
+              src={`${(import.meta.env.BASE_URL || '/').replace(/\/?$/, '/')}logo.png`}
               alt="Office of the City Agriculturist Logo"
               className="w-10 h-10 rounded-full object-cover shrink-0 bg-white ring-2 ring-[#F0B418]/70"
             />

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   APIProvider,
   AdvancedMarker,
@@ -9,7 +9,6 @@ import {
 } from '@vis.gl/react-google-maps';
 import {
   ExternalLink,
-  Layers,
   Loader2,
   MapPin,
   Maximize2,
@@ -19,6 +18,11 @@ import {
 import { MAASIN_CENTER } from '../../data/maasinBarangays';
 import { auth } from '../../lib/firebase';
 import { FieldActivity, WorkerProfile } from '../../types/fieldWork';
+import type { BarangayFeatureInfo, LiveMapLayerMode } from './LeafletLiveMap';
+
+const LeafletLiveMap = lazy(() =>
+  import('./LeafletLiveMap').then((m) => ({ default: m.LeafletLiveMap }))
+);
 
 interface MaasinPhotoMapProps {
   activities: FieldActivity[];
@@ -29,13 +33,7 @@ interface MaasinPhotoMapProps {
   onInspectPhoto: (activity: FieldActivity) => void;
 }
 
-type MapLayerMode = 'hybrid' | 'satellite' | 'roadmap';
-
-interface BarangayFeatureInfo {
-  name: string;
-  psgc: string;
-  areaKm2: number;
-}
+type MapLayerMode = LiveMapLayerMode;
 
 interface DataFeatureLike {
   getProperty(name: string): unknown;
@@ -96,7 +94,9 @@ let cachedBarangaysGeoJson: object | null = null;
 
 async function fetchMaasinBarangaysGeoJson(): Promise<object> {
   if (cachedBarangaysGeoJson) return cachedBarangaysGeoJson;
-  const res = await fetch('/data/maasin-barangays.geojson');
+  const baseUrl = import.meta.env.BASE_URL || '/';
+  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+  const res = await fetch(`${normalizedBase}data/maasin-barangays.geojson`);
   if (!res.ok) {
     throw new Error('Failed to load Maasin City barangay boundaries');
   }
@@ -119,16 +119,27 @@ interface MapControllerProps {
   fitCityTrigger: number;
 }
 
-const SatelliteMapController: React.FC<MapControllerProps> = ({
+const SatelliteMapController: React.FC<
+  MapControllerProps & { onMapUnavailable?: () => void }
+> = ({
   activities,
   activitiesKey,
   selectedActivityId,
   fitCityTrigger,
+  onMapUnavailable,
 }) => {
   const map = useMap();
   const activitiesRef = useRef<FieldActivity[]>(activities);
   activitiesRef.current = activities;
   const prevFitTriggerRef = useRef(fitCityTrigger);
+
+  useEffect(() => {
+    if (map || !onMapUnavailable) return;
+    const timer = window.setTimeout(() => {
+      onMapUnavailable();
+    }, 6000);
+    return () => window.clearTimeout(timer);
+  }, [map, onMapUnavailable]);
 
   useEffect(() => {
     if (!map) return;
@@ -468,59 +479,98 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
   const [openInfoId, setOpenInfoId] = useState<string | null>(null);
   const [mapsApiKey, setMapsApiKey] = useState<string | null>(null);
   const [loadingMapsConfig, setLoadingMapsConfig] = useState(true);
-  const [mapsConfigError, setMapsConfigError] = useState('');
+  const [googleMapsFallback, setGoogleMapsFallback] = useState(() => {
+    try {
+      return (
+        typeof window !== 'undefined' &&
+        sessionStorage.getItem('oca_gmp_fallback_origin') === window.location.origin
+      );
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    const handleFallback = () => {
+      try {
+        if (typeof window !== 'undefined') {
+          sessionStorage.setItem('oca_gmp_fallback_origin', window.location.origin);
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+      setGoogleMapsFallback(true);
+    };
+    window.addEventListener('gmp-map-fallback', handleFallback);
+    window.addEventListener('gmp-quota-exceeded', handleFallback);
+    return () => {
+      window.removeEventListener('gmp-map-fallback', handleFallback);
+      window.removeEventListener('gmp-quota-exceeded', handleFallback);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
-    const loadBackendMapsConfig = async () => {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 2500);
+
+    const loadMapsConfig = async () => {
       setLoadingMapsConfig(true);
-      setMapsConfigError('');
+      const envApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+
       try {
         const currentUser = auth.currentUser;
-        if (!currentUser) {
-          if (active) {
-            setMapsConfigError('Administrator sign-in required to load map configuration.');
-            setLoadingMapsConfig(false);
+        if (currentUser) {
+          const idToken = await currentUser.getIdToken();
+          const res = await fetch('/api/maps/config', {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+            },
+            signal: controller.signal,
+          });
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.includes('application/json')) {
+            const data = (await res.json()) as {
+              configured?: boolean;
+              apiKey?: string | null;
+            };
+            if (data.configured && data.apiKey) {
+              if (active) {
+                setMapsApiKey(data.apiKey);
+                setLoadingMapsConfig(false);
+              }
+              return;
+            }
           }
-          return;
         }
-        const idToken = await currentUser.getIdToken();
-        const res = await fetch('/api/maps/config', {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-          },
-        });
-        const data = (await res.json()) as {
-          configured?: boolean;
-          apiKey?: string | null;
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to load backend map configuration.');
-        }
-        if (active) {
-          setMapsApiKey(data.configured && data.apiKey ? data.apiKey : null);
-          setLoadingMapsConfig(false);
-        }
-      } catch (err) {
-        if (active) {
-          setMapsApiKey(null);
-          setMapsConfigError(
-            err instanceof Error
-              ? err.message
-              : 'Unable to reach backend map configuration endpoint.'
-          );
-          setLoadingMapsConfig(false);
-        }
+      } catch {
+        // Static/GitHub Pages hosts do not serve /api/maps/config; fall back cleanly.
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+
+      if (active) {
+        setMapsApiKey(envApiKey || null);
+        setLoadingMapsConfig(false);
       }
     };
 
-    void loadBackendMapsConfig();
+    void loadMapsConfig();
     return () => {
       active = false;
+      controller.abort();
+      window.clearTimeout(timeoutId);
     };
   }, []);
+
+  const validActivities = useMemo(
+    () =>
+      activities.filter(
+        (a) => Number.isFinite(a.latitude) && Number.isFinite(a.longitude)
+      ),
+    [activities]
+  );
 
   // Assign a deterministic, unique color to each registrant across all filters
   const workerColorMap = useMemo(() => {
@@ -538,7 +588,7 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
     }
 
     const extraIds = Array.from(
-      new Set(activities.map((a) => a.workerId))
+      new Set(validActivities.map((a) => a.workerId))
     ).sort();
     for (const id of extraIds) {
       if (!seen[id]) {
@@ -552,12 +602,12 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
       colorMap[id] = getUniqueColorByIndex(idx);
     });
     return colorMap;
-  }, [workers, activities]);
+  }, [workers, validActivities]);
 
   // Build legend items for registrants appearing in the current map view
   const registrantLegend = useMemo(() => {
     const byId: Record<string, RegistrantLegendItem> = {};
-    for (const act of activities) {
+    for (const act of validActivities) {
       if (!byId[act.workerId]) {
         byId[act.workerId] = {
           workerId: act.workerId,
@@ -571,36 +621,39 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
     return Object.values(byId).sort((a, b) =>
       a.workerName.localeCompare(b.workerName)
     );
-  }, [activities, workerColorMap]);
+  }, [validActivities, workerColorMap]);
 
   // Count logged activities per normalized barangay name
   const activityCountByBarangay = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const act of activities) {
+    for (const act of validActivities) {
       const key = normalizeBarangayKey(act.barangay);
       counts[key] = (counts[key] || 0) + 1;
     }
     return counts;
-  }, [activities]);
+  }, [validActivities]);
 
   const activitiesKey = useMemo(
     () =>
-      activities
+      validActivities
         .map(
           (a) =>
             `${a.id}:${a.latitude.toFixed(5)}:${a.longitude.toFixed(5)}:${a.workerId}`
         )
         .join('|'),
-    [activities]
+    [validActivities]
   );
 
   const selected =
-    activities.find((a) => a.id === selectedActivityId) || activities[0];
+    validActivities.find((a) => a.id === selectedActivityId) ||
+    validActivities[0];
 
   const displayedBoundary = hoveredBarangay || selectedBoundary;
   const displayedBoundaryLogCount = displayedBoundary
     ? activityCountByBarangay[normalizeBarangayKey(displayedBoundary.name)] || 0
     : 0;
+
+  const usingGoogleMaps = Boolean(mapsApiKey) && !googleMapsFallback;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -609,8 +662,9 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
           <div className="flex items-center gap-2 font-semibold text-[#0F1F14]">
             <Satellite className="w-4 h-4 text-[#166B1A] shrink-0" />
             <span>
-              Maasin City Google Satellite — Registrant Markings (
-              {activities.length})
+              {usingGoogleMaps
+                ? `Maasin City Google Satellite — Registrant Markings (${validActivities.length})`
+                : `Maasin City Live Satellite — Registrant Markings (${validActivities.length})`}
             </span>
           </div>
 
@@ -698,32 +752,25 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
             <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-slate-300 gap-2">
               <Loader2 className="w-7 h-7 animate-spin text-teal-400" />
               <div className="text-xs font-medium">
-                Loading authenticated map configuration...
+                Loading Live Map...
               </div>
             </div>
-          ) : !mapsApiKey ? (
-            <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-slate-200 gap-2">
-              <Layers className="w-8 h-8 text-teal-400" />
-              <div className="text-sm font-semibold">
-                {mapsConfigError
-                  ? 'Map backend authorization unavailable'
-                  : 'Google Maps API key not configured on server'}
-              </div>
-              <p className="text-xs text-slate-400 max-w-md">
-                {mapsConfigError || (
-                  <>
-                    Configure <code>GOOGLE_MAPS_API_KEY</code> in server
-                    Secrets to render Google Satellite imagery.
-                  </>
-                )}
-              </p>
-            </div>
-          ) : (
+          ) : usingGoogleMaps && mapsApiKey ? (
             <APIProvider
               apiKey={mapsApiKey}
               language="en"
               region="PH"
               libraries={['marker']}
+              onError={() => {
+                try {
+                  if (typeof window !== 'undefined') {
+                    sessionStorage.setItem('oca_gmp_fallback_origin', window.location.origin);
+                  }
+                } catch {
+                  // Ignore
+                }
+                setGoogleMapsFallback(true);
+              }}
             >
               <GoogleMap
                 mapId="DEMO_MAP_ID"
@@ -738,10 +785,11 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
                 className="w-full h-full"
               >
                 <SatelliteMapController
-                  activities={activities}
+                  activities={validActivities}
                   activitiesKey={activitiesKey}
                   selectedActivityId={selectedActivityId}
                   fitCityTrigger={fitCityTrigger}
+                  onMapUnavailable={() => setGoogleMapsFallback(true)}
                 />
 
                 <BarangayBoundaryLayer
@@ -753,7 +801,7 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
                   onClickBarangay={setSelectedBoundary}
                 />
 
-                {activities.map((act) => (
+                {validActivities.map((act) => (
                   <ActivityAdvancedMarker
                     key={act.id}
                     activity={act}
@@ -773,6 +821,42 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
                 ))}
               </GoogleMap>
             </APIProvider>
+          ) : (
+            <Suspense
+              fallback={
+                <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center text-slate-300 gap-2">
+                  <Loader2 className="w-7 h-7 animate-spin text-teal-400" />
+                  <div className="text-xs font-medium">
+                    Initializing Maasin City Live Map...
+                  </div>
+                </div>
+              }
+            >
+              <LeafletLiveMap
+                activities={validActivities}
+                activitiesKey={activitiesKey}
+                workerColorMap={workerColorMap}
+                defaultColor={REGISTRANT_COLOR_PALETTE[0]}
+                cityBounds={MAASIN_CITY_BOUNDS}
+                mapTypeId={mapTypeId}
+                showBoundaries={showBoundaries}
+                highlightedBarangay={highlightedBarangay}
+                activeBarangayName={selectedBoundary?.name || null}
+                selectedActivityId={selectedActivityId}
+                openInfoId={openInfoId}
+                fitCityTrigger={fitCityTrigger}
+                loadBarangaysGeoJson={fetchMaasinBarangaysGeoJson}
+                normalizeBarangayKey={normalizeBarangayKey}
+                onHoverBarangay={setHoveredBarangay}
+                onClickBarangay={setSelectedBoundary}
+                onSelectActivity={(act) => {
+                  onSelectActivity(act);
+                  setOpenInfoId(act.id);
+                }}
+                onCloseInfo={() => setOpenInfoId(null)}
+                onInspectPhoto={onInspectPhoto}
+              />
+            </Suspense>
           )}
         </div>
 
@@ -825,12 +909,12 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
         </div>
 
         <div className="overflow-y-auto divide-y divide-[#E5ECE2] flex-1">
-          {activities.length === 0 ? (
+          {validActivities.length === 0 ? (
             <div className="p-6 text-xs text-slate-500 text-center">
               No uploaded photo coordinates match the current filter.
             </div>
           ) : (
-            activities.map((act) => {
+            validActivities.map((act) => {
               const active = selected?.id === act.id;
               const markerColor =
                 workerColorMap[act.workerId] || REGISTRANT_COLOR_PALETTE[0];

@@ -12,10 +12,13 @@ import {
   auth,
   CachedSessionData,
   clearCachedSession,
+  consumeGoogleRedirectResult,
   fetchMyWorkerProfile,
+  formatFirebaseAuthError,
   loadCachedSession,
   resolveAdminAccess,
   saveCachedSession,
+  setFirestoreNetworkEnabled,
   signOutUser,
 } from './lib/firebase';
 import { AdminRole, WorkerProfile } from './types/fieldWork';
@@ -34,9 +37,16 @@ const WorkerPortal = lazy(() =>
 
 type AppRoute = 'worker' | 'admin' | 'privacy' | 'terms' | 'notfound';
 
+const BASE_PATH = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+
 function getCurrentPathname(): string {
   if (typeof window === 'undefined') return '/';
-  return window.location.pathname || '/';
+  const raw = window.location.pathname || '/';
+  if (BASE_PATH && raw.toLowerCase().startsWith(BASE_PATH.toLowerCase())) {
+    const stripped = raw.slice(BASE_PATH.length);
+    return stripped.startsWith('/') ? stripped || '/' : `/${stripped}`;
+  }
+  return raw;
 }
 
 function resolveRoute(pathname: string): AppRoute {
@@ -51,12 +61,16 @@ function resolveRoute(pathname: string): AppRoute {
   return 'notfound';
 }
 
+const ASSET_BASE = (import.meta.env.BASE_URL || '/').endsWith('/')
+  ? import.meta.env.BASE_URL || '/'
+  : `${import.meta.env.BASE_URL}/`;
+
 function AppLoadingFallback({ message }: { message: string }) {
   return (
     <div className="min-h-screen bg-[#F7F9F4] flex items-center justify-center p-6">
       <div className="flex flex-col items-center gap-3 text-slate-600 text-center">
         <img
-          src="/logo.png"
+          src={`${ASSET_BASE}logo.png`}
           alt="Office of the City Agriculturist Seal"
           className="w-14 h-14 rounded-full object-cover"
         />
@@ -100,6 +114,7 @@ function AppContent() {
     () => initialCached?.workerProfile ?? null
   );
   const [loadingContext, setLoadingContext] = useState(false);
+  const [authServiceError, setAuthServiceError] = useState<string | null>(null);
 
   const [pathname, setPathname] = useState<string>(() => getCurrentPathname());
   const activeRoute = resolveRoute(pathname);
@@ -139,17 +154,38 @@ function AppContent() {
   }, [activeRoute, pathname]);
 
   const navigatePath = (targetPath: '/' | '/admin' | '/privacy' | '/terms') => {
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+    const fullTarget = BASE_PATH ? `${BASE_PATH}${targetPath}` : targetPath;
+    if (window.location.pathname !== fullTarget) {
+      window.history.pushState({}, '', fullTarget);
     }
     setPathname(targetPath);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   useEffect(() => {
+    let active = true;
+    consumeGoogleRedirectResult()
+      .then(({ signedIn, targetPortal }) => {
+        if (!active) return;
+        if (signedIn && targetPortal === 'admin') {
+          navigatePath('/admin');
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setAuthServiceError(formatFirebaseAuthError(err));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       const cached = loadCachedSession();
       if (!firebaseUser) {
+        void setFirestoreNetworkEnabled(false);
         if (
           typeof navigator !== 'undefined' &&
           !navigator.onLine &&
@@ -175,6 +211,65 @@ function AppContent() {
         setWorkerProfile(null);
         setAuthReady(true);
         return;
+      }
+
+      setAuthServiceError(null);
+
+      // Verify ID token health before mounting live Firestore listeners so
+      // service-restricted or expired auth sessions do not loop Firestore token fetches.
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        try {
+          await firebaseUser.getIdToken(false);
+          await setFirestoreNetworkEnabled(true);
+        } catch (tokenErr) {
+          const errCode =
+            typeof tokenErr === 'object' && tokenErr !== null && 'code' in tokenErr
+              ? String((tokenErr as { code?: unknown }).code).toLowerCase()
+              : '';
+          const errMsg =
+            tokenErr instanceof Error ? tokenErr.message.toLowerCase() : '';
+
+          if (
+            errCode.includes('permission-denied-on-the-service') ||
+            errMsg.includes('permission-denied-on-the-service')
+          ) {
+            await setFirestoreNetworkEnabled(false);
+            setAuthServiceError(
+              'Firebase Authentication token refresh was rejected by Google Cloud (auth/permission-denied-on-the-service). Verify that Identity Toolkit API and Token Service API are enabled and allowed on your Firebase API key.'
+            );
+            setUser(null);
+            if (cached && cached.workerProfile) {
+              setOfflineSession(cached);
+              setIsAdminUser(cached.isAdminUser);
+              setAdminRole(cached.adminRole ?? null);
+              setAdminOffice(cached.adminOffice ?? null);
+              setAdminOfficeId(cached.adminOfficeId ?? null);
+              setWorkerProfile(cached.workerProfile);
+            } else {
+              setOfflineSession(null);
+            }
+            setLoadingContext(false);
+            setAuthReady(true);
+            return;
+          }
+
+          if (
+            errCode.includes('user-token-expired') ||
+            errCode.includes('invalid-user-token') ||
+            errCode.includes('user-disabled')
+          ) {
+            await setFirestoreNetworkEnabled(false);
+            await signOutUser();
+            setUser(null);
+            setOfflineSession(null);
+            setLoadingContext(false);
+            setAuthReady(true);
+            return;
+          }
+          await setFirestoreNetworkEnabled(true);
+        }
+      } else {
+        await setFirestoreNetworkEnabled(false);
       }
 
       setUser(firebaseUser);
@@ -233,6 +328,7 @@ function AppContent() {
 
   const handleExplicitSignOut = async () => {
     clearCachedSession();
+    setAuthServiceError(null);
     setOfflineSession(null);
     setWorkerProfile(null);
     setIsAdminUser(false);
@@ -282,6 +378,21 @@ function AppContent() {
   if (!user && !offlineSession) {
     return (
       <>
+        {authServiceError && (
+          <div className="bg-red-50 border-b border-red-200 text-red-900 px-4 py-3 text-xs md:text-sm flex flex-wrap items-center justify-center gap-3">
+            <span className="font-medium text-center">{authServiceError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthServiceError(null);
+                void handleExplicitSignOut();
+              }}
+              className="px-3 py-1 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 cursor-pointer"
+            >
+              Reset Session
+            </button>
+          </div>
+        )}
         <AuthGate
           requestedAdminRoute={activeRoute === 'admin'}
           onSelectPortalPreference={(pref) =>
@@ -346,16 +457,30 @@ function AppContent() {
   }
 
   return (
-    <Suspense
-      fallback={<AppLoadingFallback message="Opening Field Worker App..." />}
-    >
-      <WorkerPortal
+    <>
+      {authServiceError && (
+        <div className="bg-red-50 border-b border-red-200 text-red-900 px-4 py-2.5 text-xs md:text-sm flex flex-wrap items-center justify-center gap-3">
+          <span className="font-medium text-center">{authServiceError}</span>
+          <button
+            type="button"
+            onClick={() => void handleExplicitSignOut()}
+            className="px-3 py-1 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 cursor-pointer"
+          >
+            Reset Session
+          </button>
+        </div>
+      )}
+      <Suspense
+        fallback={<AppLoadingFallback message="Opening Field Worker App..." />}
+      >
+        <WorkerPortal
         uid={activeUid}
         email={activeEmail}
         displayName={activeDisplayName}
         isAdminUser={isAdminUser}
         adminRole={adminRole}
         adminOffice={adminOffice}
+        isOfflineSession={!user}
         workerProfile={workerProfile}
         onProfileChange={(next) => {
           setWorkerProfile(next);
@@ -376,6 +501,7 @@ function AppContent() {
         onSignOut={handleExplicitSignOut}
       />
     </Suspense>
+    </>
   );
 }
 

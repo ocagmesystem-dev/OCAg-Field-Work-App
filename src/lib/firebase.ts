@@ -1,14 +1,18 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
 } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  disableNetwork,
   doc,
+  enableNetwork,
   getDoc,
   getDocFromCache,
   getDocFromServer,
@@ -271,6 +275,13 @@ function getFriendlyFirestoreMessage(
   const lower = rawMessage.toLowerCase();
 
   if (
+    code.includes('permission-denied-on-the-service') ||
+    lower.includes('permission-denied-on-the-service') ||
+    lower.includes('fetching auth token failed')
+  ) {
+    return 'Firebase Auth service permission was denied for this project API key. Check Token Service / Identity Toolkit API access and sign in again.';
+  }
+  if (
     code.includes('permission-denied') ||
     lower.includes('missing or insufficient permissions')
   ) {
@@ -335,25 +346,164 @@ export function handleFirestoreError(
   throw new Error(getFriendlyFirestoreMessage(error, operationType));
 }
 
-async function testConnection() {
+let firestoreNetworkState: boolean | null = null;
+let firestoreNetworkQueue: Promise<void> = Promise.resolve();
+
+export function setFirestoreNetworkEnabled(enabled: boolean): Promise<void> {
+  const run = async () => {
+    if (firestoreNetworkState === enabled) return;
+    try {
+      if (enabled) {
+        await enableNetwork(db);
+      } else {
+        await disableNetwork(db);
+      }
+      firestoreNetworkState = enabled;
+    } catch {
+      // Ignore transient network toggle errors
+    }
+  };
+  firestoreNetworkQueue = firestoreNetworkQueue.then(run, run);
+  return firestoreNetworkQueue;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    await setFirestoreNetworkEnabled(false);
     return;
   }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await auth.authStateReady();
+    if (!auth.currentUser) {
+      return;
+    }
+    await auth.currentUser.getIdToken(false);
+    await setFirestoreNetworkEnabled(true);
+    await withTimeout(
+      getDocFromServer(doc(db, 'test', 'connection')),
+      5000,
+      'Firestore connection test'
+    );
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code).toLowerCase()
+        : '';
+    if (
+      code.includes('permission-denied-on-the-service') ||
+      msg.includes('permission-denied-on-the-service')
+    ) {
+      await setFirestoreNetworkEnabled(false);
       console.warn('Firestore operating in offline cache mode.');
     }
   }
 }
-testConnection();
+
+export const PENDING_PORTAL_STORAGE_KEY = 'oca_pending_portal_v1';
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
+export function formatFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code).toLowerCase()
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const lower = msg.toLowerCase();
+
+  if (
+    code.includes('permission-denied-on-the-service') ||
+    lower.includes('permission-denied-on-the-service')
+  ) {
+    return 'Google Cloud rejected Firebase Authentication (auth/permission-denied-on-the-service). Verify that Identity Toolkit API and Token Service API are enabled and allowed on this project API key.';
+  }
+  if (code.includes('popup-blocked')) {
+    return 'Sign-in popup was blocked by your browser. Please allow popups for this site or open the app in a new tab.';
+  }
+  if (code.includes('popup-closed-by-user')) {
+    return 'Google sign-in was closed before completing login. Click Sign In to try again.';
+  }
+  if (code.includes('cancelled-popup-request')) {
+    return 'Sign-in request was replaced. Please wait a moment and click Sign In again.';
+  }
+  if (code.includes('unauthorized-domain')) {
+    const host =
+      typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code.includes('network-request-failed')) {
+    return 'Network error while contacting Google Sign-In. Check your internet connection and try again.';
+  }
+  if (code.includes('operation-not-allowed')) {
+    return 'Google Sign-In provider is not enabled in Firebase Authentication.';
+  }
+  if (code.includes('operation-not-supported-in-this-environment')) {
+    return 'Sign-in popup is not supported in this embedded browser view. Open the app in a new browser tab to sign in.';
+  }
+  return msg || 'Google sign-in was cancelled or blocked.';
+}
+
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function signInWithGoogleRedirect(
+  targetPortal: 'worker' | 'admin'
+): Promise<void> {
+  try {
+    sessionStorage.setItem(PENDING_PORTAL_STORAGE_KEY, targetPortal);
+  } catch {
+    // Ignore storage restriction
+  }
+  await signInWithRedirect(auth, googleProvider);
+}
+
+export async function consumeGoogleRedirectResult(): Promise<{
+  signedIn: boolean;
+  targetPortal: 'worker' | 'admin' | null;
+}> {
+  let targetPortal: 'worker' | 'admin' | null = null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_PORTAL_STORAGE_KEY);
+    if (raw === 'admin' || raw === 'worker') {
+      targetPortal = raw;
+    }
+  } catch {
+    // Ignore
+  }
+
+  const result = await getRedirectResult(auth);
+  if (result?.user) {
+    try {
+      sessionStorage.removeItem(PENDING_PORTAL_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    return { signedIn: true, targetPortal };
+  }
+  return { signedIn: false, targetPortal: null };
 }
 
 export async function switchGoogleAccount() {
@@ -406,7 +556,14 @@ export async function resolveAdminAccess(
   };
 
   try {
-    const snap = await getDoc(docRef);
+    let snap = await withTimeout(getDoc(docRef), 7000, 'Admin access check');
+    if (!snap.exists() && snap.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine)) {
+      try {
+        snap = await withTimeout(getDocFromServer(docRef), 5000, 'Admin server check');
+      } catch {
+        // Proceed with office email check or cache fallback
+      }
+    }
     if (snap.exists()) {
       return mapAdminDoc(snap.data() as AdminUser);
     }
@@ -414,8 +571,12 @@ export async function resolveAdminAccess(
     // Check if the user's email has been pre-designated for an Office by the Main Admin
     const cleanEmail = email?.trim().toLowerCase() || '';
     if (cleanEmail) {
-      const officeSnap = await getDocs(
-        query(collection(db, 'offices'), where('adminEmail', '==', cleanEmail), limit(1))
+      const officeSnap = await withTimeout(
+        getDocs(
+          query(collection(db, 'offices'), where('adminEmail', '==', cleanEmail), limit(1))
+        ),
+        7000,
+        'Office admin check'
       );
       if (!officeSnap.empty) {
         const officeDoc = officeSnap.docs[0].data() as OfficeRecord;
@@ -502,7 +663,14 @@ export async function fetchMyWorkerProfile(uid: string): Promise<WorkerProfile |
   const path = `workers/${uid}`;
   const docRef = doc(db, 'workers', uid);
   try {
-    const snap = await getDoc(docRef);
+    let snap = await withTimeout(getDoc(docRef), 7000, 'Worker profile lookup');
+    if (!snap.exists() && snap.metadata.fromCache && (typeof navigator === 'undefined' || navigator.onLine)) {
+      try {
+        snap = await withTimeout(getDocFromServer(docRef), 5000, 'Worker server lookup');
+      } catch {
+        // Fall through
+      }
+    }
     return snap.exists() ? (snap.data() as WorkerProfile) : null;
   } catch (error) {
     // Offline fallback: read from Firestore IndexedDB cache, then localStorage session cache
