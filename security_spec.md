@@ -24,3 +24,5 @@
 11. **Backdated Timestamp Spoofing**: Worker creates `/field_activities/{id}` with client-supplied past `createdAt` (`!= request.time`).
 12. **Unverified Email Token Bypass & Audit Tampering**: Unverified token attempts any write, or any user attempts to update/delete `/audit_logs/{logId}`.
 13. **Self-Assigned or Spoofed Office**: Worker self-registers with `department != "Pending Office Assignment"`, updates their own `department`, or submits a `field_activities` / `field_work_plans` document tagged with a different Office than `myWorker().department`.
+14. **Designated Office Admin Cross-Office Access**: Designated Admin for Office A attempts to list `/workers`, `/field_activities`, or `/field_work_plans` without `department == "Office A"`, attempts to read `/activity_photos/{id}` belonging to Office B, or attempts to create/modify `/offices/{id}` or `/admins/{id}` for another Office.
+

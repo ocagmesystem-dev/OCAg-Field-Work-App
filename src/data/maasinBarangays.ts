@@ -91,28 +91,6 @@ export const FIELD_ACTIVITY_TYPES: string[] = [
 export const CITY_AGRICULTURIST_OFFICE = 'Office of the City Agriculturist';
 export const UNASSIGNED_OFFICE = 'Pending Office Assignment';
 
-// Official Offices, Programs & Support Sections under the Office of the City Agriculturist
-export const OCA_OFFICES: string[] = [
-  'Administrative & Planning Division',
-  'Rice Program',
-  'High Value Crops',
-  'Livestock and Poultry',
-  'Corn & Cassava',
-  'Abaca and Coconut',
-  'Farm Mechanization',
-  'Agricultural Production',
-  'Agricultural and Biosystem Engineering',
-  'Agribusiness, Marketing and Livelihood',
-  'Institutional Development',
-  'Fisheries',
-  'Environment',
-  'Philippine Crop Insurance Corporation (PCIC)',
-  'Organic Farming',
-  CITY_AGRICULTURIST_OFFICE,
-];
-
-export const MAASIN_DEPARTMENTS: string[] = OCA_OFFICES;
-
 export function isAssignedOffice(department?: string | null): boolean {
   const trimmed = (department || '').trim();
   return trimmed.length >= 2 && trimmed !== UNASSIGNED_OFFICE;

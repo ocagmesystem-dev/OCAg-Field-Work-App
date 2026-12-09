@@ -27,11 +27,42 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function isAdmin() {
+    function hasAdminDoc() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function adminDoc() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isMainAdmin() {
       return isVerifiedUser() && (
         request.auth.token.email == 'ehmcentuna19@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        (
+          hasAdminDoc() && (
+            !('role' in adminDoc()) ||
+            adminDoc().role == 'main'
+          )
+        )
       );
+    }
+
+    function isOfficeAdmin() {
+      return isVerifiedUser() &&
+        hasAdminDoc() &&
+        adminDoc().role == 'office_admin' &&
+        'assignedOffice' in adminDoc() &&
+        adminDoc().assignedOffice is string &&
+        adminDoc().assignedOffice.size() >= 2;
+    }
+
+    function myAdminOffice() {
+      return adminDoc().assignedOffice;
+    }
+
+    function isAdmin() {
+      return isMainAdmin() || isOfficeAdmin();
     }
 
     function isApprovedWorker() {
@@ -45,7 +76,7 @@ service cloud.firestore {
     }
 
     function identityMatches(data) {
-      return isAdmin() || (
+      return isMainAdmin() || (
         data.workerName == myWorker().fullName &&
         data.employeeId == myWorker().employeeId &&
         (!('department' in data) || data.department == myWorker().department)
@@ -67,15 +98,38 @@ service cloud.firestore {
       );
     }
 
+    function photoBelongsToOffice(data, office) {
+      return exists(/databases/$(database)/documents/field_activities/$(data.activityId)) &&
+        get(/databases/$(database)/documents/field_activities/$(data.activityId)).data.department == office;
+    }
+
     // Validation helpers
     function isValidAdmin(data, adminId) {
       return data.keys().hasAll(['uid', 'email', 'name', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'name', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'name', 'role', 'assignedOffice', 'officeId', 'createdAt']) &&
         data.uid is string && data.uid == adminId && isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        (!('role' in data) || data.role in ['main', 'office_admin']) &&
+        (!('assignedOffice' in data) || (data.assignedOffice is string && data.assignedOffice.size() >= 2 && data.assignedOffice.size() <= 80)) &&
+        (!('officeId' in data) || (data.officeId is string && isValidId(data.officeId))) &&
+        (!('role' in data) || data.role != 'office_admin' || ('assignedOffice' in data && data.assignedOffice is string && data.assignedOffice.size() >= 2)) &&
         data.createdAt is timestamp;
     }
+
+    function isValidOffice(data, officeId) {
+      return data.keys().hasAll(['id', 'name', 'adminEmail', 'adminName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'description', 'adminUid', 'adminEmail', 'adminName', 'createdAt', 'updatedAt']) &&
+        data.id is string && data.id == officeId && isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 200)) &&
+        (!('adminUid' in data) || (data.adminUid is string && data.adminUid.size() <= 128 && (data.adminUid == '' || isValidId(data.adminUid)))) &&
+        data.adminEmail is string && data.adminEmail.size() <= 150 && (data.adminEmail == '' || data.adminEmail.size() >= 3) &&
+        data.adminName is string && data.adminName.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidWorker(data, workerId) {
       return data.keys().hasAll([
           'uid', 'email', 'fullName', 'employeeId', 'designation',
@@ -212,27 +266,85 @@ service cloud.firestore {
       allow get: if isSignedIn();
     }
 
-    // Admins collection (bootstrap admin or appointed admin accounts)
+    // Offices collection (Main Admin configures Offices and their Designated Office Admin)
+    match /offices/{officeId} {
+      allow get: if isSignedIn() && isValidId(officeId) && (
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().name == myAdminOffice()) ||
+        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower())
+      );
+      allow list: if isMainAdmin() ||
+        (isOfficeAdmin() && existing().name == myAdminOffice()) ||
+        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower());
+
+      allow create: if isMainAdmin() && isValidId(officeId) &&
+        isValidOffice(incoming(), officeId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() && isValidId(officeId) &&
+        isValidOffice(incoming(), officeId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isMainAdmin() ||
+          (
+            existing().adminEmail != '' &&
+            existing().adminEmail == request.auth.token.email.lower() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['adminUid', 'updatedAt']) &&
+            incoming().adminUid == request.auth.uid
+          )
+        );
+
+      allow delete: if isMainAdmin() && isValidId(officeId);
+    }
+
+    // Admins collection (main admin and designated office admin accounts)
     match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(adminId) &&
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isMainAdmin());
+      allow list: if isMainAdmin();
+
+      allow create: if isVerifiedUser() && isValidId(adminId) &&
         isValidAdmin(incoming(), adminId) &&
         incoming().createdAt == request.time &&
-        (exists(/databases/$(database)/documents/workers/$(adminId)) || adminId == request.auth.uid);
-      allow update: if isAdmin() && isValidId(adminId) &&
+        (
+          (
+            isMainAdmin() &&
+            (exists(/databases/$(database)/documents/workers/$(adminId)) || adminId == request.auth.uid)
+          ) ||
+          (
+            adminId == request.auth.uid &&
+            incoming().role == 'office_admin' &&
+            'officeId' in incoming() &&
+            isValidId(incoming().officeId) &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            exists(/databases/$(database)/documents/offices/$(incoming().officeId)) &&
+            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.adminEmail == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.name == incoming().assignedOffice
+          )
+        );
+
+      allow update: if isMainAdmin() && isValidId(adminId) &&
         isValidAdmin(incoming(), adminId) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email']);
-      allow delete: if isAdmin() && isValidId(adminId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'assignedOffice', 'officeId']);
+
+      allow delete: if isMainAdmin() && isValidId(adminId) &&
         existing().email != 'ehmcentuna19@gmail.com';
     }
 
-    // Workers collection (PII isolated to owner or admin)
+    // Workers collection (PII isolated to owner, their Office Admin, or Main Admin)
     match /workers/{workerId} {
-      allow get: if isSignedIn() && isValidId(workerId) && (workerId == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(workerId) && (
+        workerId == request.auth.uid ||
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice())
+      );
+      allow list: if isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        (isSignedIn() && existing().uid == request.auth.uid);
 
       allow create: if isVerifiedUser() && isValidId(workerId) &&
         isValidWorker(incoming(), workerId) &&
@@ -244,7 +356,13 @@ service cloud.firestore {
             incoming().status == 'pending' &&
             incoming().department == 'Pending Office Assignment'
           ) ||
-          isAdmin()
+          (
+            isOfficeAdmin() &&
+            incoming().uid == request.auth.uid &&
+            incoming().status == 'approved' &&
+            incoming().department == myAdminOffice()
+          ) ||
+          isMainAdmin()
         );
 
       allow update: if isVerifiedUser() && isValidId(workerId) &&
@@ -255,7 +373,16 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            isMainAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'designation', 'department', 'assignedZone',
+              'employeeId', 'fullName', 'contactNumber', 'profilePhotoData', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOfficeAdmin() &&
+            existing().department == myAdminOffice() &&
+            incoming().department == myAdminOffice() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'designation', 'department', 'assignedZone',
               'employeeId', 'fullName', 'contactNumber', 'profilePhotoData', 'updatedAt'
@@ -288,13 +415,19 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isAdmin() && isValidId(workerId);
+      allow delete: if isMainAdmin() && isValidId(workerId);
     }
 
-    // Field Activities collection
+    // Field Activities collection (office-scoped for Designated Office Admins)
     match /field_activities/{activityId} {
-      allow get: if isSignedIn() && isValidId(activityId) && (existing().workerId == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().workerId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(activityId) && (
+        existing().workerId == request.auth.uid ||
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice())
+      );
+      allow list: if isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        (isSignedIn() && existing().workerId == request.auth.uid);
 
       allow create: if isVerifiedUser() && isValidId(activityId) &&
         isValidFieldActivity(incoming(), activityId) &&
@@ -303,7 +436,7 @@ service cloud.firestore {
         incoming().adminNotes == '' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (isAdmin() || isApprovedWorker()) &&
+        (isMainAdmin() || isOfficeAdmin() || isApprovedWorker()) &&
         identityMatches(incoming()) &&
         activityMatchesPhoto(incoming(), activityId);
 
@@ -315,9 +448,17 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            isMainAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'verificationStatus', 'adminNotes', 'department', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOfficeAdmin() &&
+            existing().department == myAdminOffice() &&
+            incoming().department == existing().department &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'verificationStatus', 'adminNotes', 'updatedAt'
             ])
           ) ||
           (
@@ -332,35 +473,51 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isAdmin() && isValidId(activityId);
+      allow delete: if (
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice())
+      ) && isValidId(activityId);
     }
 
-    // Activity Photos collection (immutable GPS-stamped JPEG evidence)
+    // Activity Photos collection (immutable GPS-stamped JPEG evidence, office-scoped for Office Admins)
     match /activity_photos/{photoId} {
-      allow get: if isSignedIn() && isValidId(photoId) && (existing().workerId == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().workerId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(photoId) && (
+        existing().workerId == request.auth.uid ||
+        isMainAdmin() ||
+        (isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
+      );
+      allow list: if isMainAdmin() || (isSignedIn() && existing().workerId == request.auth.uid);
 
       allow create: if isVerifiedUser() && isValidId(photoId) &&
         isValidActivityPhoto(incoming(), photoId) &&
         incoming().workerId == request.auth.uid &&
         incoming().createdAt == request.time &&
-        (isAdmin() || isApprovedWorker()) &&
+        (isMainAdmin() || isOfficeAdmin() || isApprovedWorker()) &&
         photoMatchesActivity(incoming(), photoId);
 
       allow update: if false;
-      allow delete: if isAdmin() && isValidId(photoId);
+      allow delete: if (
+        isMainAdmin() ||
+        (isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
+      ) && isValidId(photoId);
     }
 
-    // Field Work Plans collection (scheduled activities for Calendar of Activities)
+    // Field Work Plans collection (scheduled activities, office-scoped for Office Admins)
     match /field_work_plans/{planId} {
-      allow get: if isSignedIn() && isValidId(planId) && (existing().workerId == request.auth.uid || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().workerId == request.auth.uid);
+      allow get: if isSignedIn() && isValidId(planId) && (
+        existing().workerId == request.auth.uid ||
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice())
+      );
+      allow list: if isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        (isSignedIn() && existing().workerId == request.auth.uid);
 
       allow create: if isVerifiedUser() && isValidId(planId) &&
         isValidFieldWorkPlan(incoming(), planId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (isAdmin() || (incoming().workerId == request.auth.uid && isApprovedWorker())) &&
+        (isMainAdmin() || (incoming().workerId == request.auth.uid && (isOfficeAdmin() || isApprovedWorker()))) &&
         identityMatches(incoming());
 
       allow update: if isVerifiedUser() && isValidId(planId) &&
@@ -371,9 +528,17 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (
           (
-            isAdmin() &&
+            isMainAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'department', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOfficeAdmin() &&
+            existing().department == myAdminOffice() &&
+            incoming().department == existing().department &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'updatedAt'
             ])
           ) ||
           (
@@ -385,14 +550,17 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isVerifiedUser() && isValidId(planId) &&
-        (isAdmin() || (isApprovedWorker() && existing().workerId == request.auth.uid));
+      allow delete: if isVerifiedUser() && isValidId(planId) && (
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        (isApprovedWorker() && existing().workerId == request.auth.uid)
+      );
     }
 
-    // Immutable Admin Audit Logs
+    // Immutable Admin Audit Logs (Main Admin reads, all admins append)
     match /audit_logs/{logId} {
-      allow get: if isAdmin() && isValidId(logId);
-      allow list: if isAdmin();
+      allow get: if isMainAdmin() && isValidId(logId);
+      allow list: if isMainAdmin();
       allow create: if isAdmin() && isValidId(logId) &&
         isValidAuditLog(incoming(), logId) &&
         incoming().actorUid == request.auth.uid &&

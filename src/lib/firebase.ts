@@ -33,8 +33,12 @@ import {
 } from '../data/maasinBarangays';
 import {
   ActivityPhoto,
+  AdminAccessContext,
+  AdminRole,
+  AdminUser,
   FieldActivity,
   FieldWorkPlan,
+  OfficeRecord,
   PendingFieldWorkPlan,
   QueuedFieldActivity,
   VerificationStatus,
@@ -54,6 +58,9 @@ export interface CachedSessionData {
   email: string;
   displayName: string;
   isAdminUser: boolean;
+  adminRole?: AdminRole | null;
+  adminOffice?: string | null;
+  adminOfficeId?: string | null;
   workerProfile: WorkerProfile | null;
 }
 
@@ -358,28 +365,107 @@ export async function signOutUser() {
   return signOut(auth);
 }
 
-export async function checkIsAdmin(
+export async function resolveAdminAccess(
   uid: string,
-  email?: string | null
-): Promise<boolean> {
+  email?: string | null,
+  displayName?: string | null
+): Promise<AdminAccessContext> {
   if (email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
-    return true;
+    return {
+      isAdmin: true,
+      role: 'main',
+      assignedOffice: null,
+      officeId: null,
+    };
   }
-  if (!uid) return false;
+  if (!uid) {
+    return {
+      isAdmin: false,
+      role: null,
+      assignedOffice: null,
+      officeId: null,
+    };
+  }
+
   const docRef = doc(db, 'admins', uid);
+  const mapAdminDoc = (data: AdminUser): AdminAccessContext => {
+    if (data.role === 'office_admin' && data.assignedOffice) {
+      return {
+        isAdmin: true,
+        role: 'office_admin',
+        assignedOffice: data.assignedOffice,
+        officeId: data.officeId || null,
+      };
+    }
+    return {
+      isAdmin: true,
+      role: 'main',
+      assignedOffice: null,
+      officeId: null,
+    };
+  };
+
   try {
     const snap = await getDoc(docRef);
-    return snap.exists();
+    if (snap.exists()) {
+      return mapAdminDoc(snap.data() as AdminUser);
+    }
+
+    // Check if the user's email has been pre-designated for an Office by the Main Admin
+    const cleanEmail = email?.trim().toLowerCase() || '';
+    if (cleanEmail) {
+      const officeSnap = await getDocs(
+        query(collection(db, 'offices'), where('adminEmail', '==', cleanEmail), limit(1))
+      );
+      if (!officeSnap.empty) {
+        const officeDoc = officeSnap.docs[0].data() as OfficeRecord;
+        const batch = writeBatch(db);
+        batch.set(docRef, {
+          uid,
+          email: cleanEmail.slice(0, 150),
+          name: (displayName?.trim() || officeDoc.adminName || cleanEmail).slice(0, 100),
+          role: 'office_admin',
+          assignedOffice: officeDoc.name,
+          officeId: officeDoc.id,
+          createdAt: serverTimestamp(),
+        });
+        batch.update(doc(db, 'offices', officeDoc.id), {
+          adminUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+        return {
+          isAdmin: true,
+          role: 'office_admin',
+          assignedOffice: officeDoc.name,
+          officeId: officeDoc.id,
+        };
+      }
+    }
+
+    return {
+      isAdmin: false,
+      role: null,
+      assignedOffice: null,
+      officeId: null,
+    };
   } catch (error) {
     try {
       const cachedSnap = await getDocFromCache(docRef);
-      if (cachedSnap.exists()) return true;
+      if (cachedSnap.exists()) {
+        return mapAdminDoc(cachedSnap.data() as AdminUser);
+      }
     } catch {
       // Ignore cache miss
     }
     const cachedSession = loadCachedSession();
-    if (cachedSession && cachedSession.uid === uid) {
-      return cachedSession.isAdminUser;
+    if (cachedSession && cachedSession.uid === uid && cachedSession.isAdminUser) {
+      return {
+        isAdmin: true,
+        role: cachedSession.adminRole || 'main',
+        assignedOffice: cachedSession.adminOffice || null,
+        officeId: cachedSession.adminOfficeId || null,
+      };
     }
     const msg = error instanceof Error ? error.message.toLowerCase() : '';
     if (
@@ -387,11 +473,29 @@ export async function checkIsAdmin(
       msg.includes('offline') ||
       msg.includes('unavailable')
     ) {
-      return false;
+      return {
+        isAdmin: false,
+        role: null,
+        assignedOffice: null,
+        officeId: null,
+      };
     }
     console.warn('Admin check fallback:', error);
-    return false;
+    return {
+      isAdmin: false,
+      role: null,
+      assignedOffice: null,
+      officeId: null,
+    };
   }
+}
+
+export async function checkIsAdmin(
+  uid: string,
+  email?: string | null
+): Promise<boolean> {
+  const ctx = await resolveAdminAccess(uid, email);
+  return ctx.isAdmin;
 }
 
 export async function fetchMyWorkerProfile(uid: string): Promise<WorkerProfile | null> {
@@ -437,6 +541,8 @@ export async function registerWorkerProfile(input: {
   assignedZone: string;
   profilePhotoData?: string;
   isAdminUser?: boolean;
+  adminRole?: AdminRole | null;
+  adminOffice?: string | null;
   existingProfile?: WorkerProfile | null;
 }): Promise<WorkerProfile> {
   const path = `workers/${input.uid}`;
@@ -444,15 +550,21 @@ export async function registerWorkerProfile(input: {
   const cleanEmpId = input.employeeId.trim().slice(0, 40);
   const cleanDesignation = input.designation.trim().slice(0, 80);
   const requestedDepartment = input.department.trim().slice(0, 80);
-  const cleanDepartment = input.existingProfile
-    ? input.isAdminUser && requestedDepartment.length >= 2
-      ? requestedDepartment
-      : input.existingProfile.department || UNASSIGNED_OFFICE
-    : input.isAdminUser
-      ? requestedDepartment.length >= 2
+  const isLockedOfficeAdmin =
+    Boolean(input.isAdminUser) &&
+    input.adminRole === 'office_admin' &&
+    Boolean(input.adminOffice);
+  const cleanDepartment = isLockedOfficeAdmin
+    ? input.adminOffice!.trim().slice(0, 80)
+    : input.existingProfile
+      ? input.isAdminUser && requestedDepartment.length >= 2
         ? requestedDepartment
-        : CITY_AGRICULTURIST_OFFICE
-      : UNASSIGNED_OFFICE;
+        : input.existingProfile.department || UNASSIGNED_OFFICE
+      : input.isAdminUser
+        ? requestedDepartment.length >= 2
+          ? requestedDepartment
+          : CITY_AGRICULTURIST_OFFICE
+        : UNASSIGNED_OFFICE;
   const cleanContact = input.contactNumber.trim().slice(0, 25);
   const cleanZone = input.assignedZone.trim().slice(0, 250);
   const cleanPhoto =
@@ -664,7 +776,8 @@ export async function adminUpdateWorkerAccess(
     assignedZone: string;
     fullName: string;
     contactNumber: string;
-  }
+  },
+  options?: { syncHistoricalRecords?: boolean }
 ): Promise<void> {
   const path = `workers/${workerId}`;
   const cleanDepartment =
@@ -689,6 +802,36 @@ export async function adminUpdateWorkerAccess(
       `Updated worker ${updates.fullName.trim()} (${updates.employeeId.trim()}) status=${updates.status}, office=${cleanDepartment}`
     );
     await batch.commit();
+
+    if (options?.syncHistoricalRecords && cleanDepartment !== UNASSIGNED_OFFICE) {
+      const [actSnap, planSnap] = await Promise.all([
+        getDocs(
+          query(collection(db, 'field_activities'), where('workerId', '==', workerId))
+        ),
+        getDocs(
+          query(collection(db, 'field_work_plans'), where('workerId', '==', workerId))
+        ),
+      ]);
+      const refsToSync = [
+        ...actSnap.docs
+          .filter((d) => d.data()?.department !== cleanDepartment)
+          .map((d) => d.ref),
+        ...planSnap.docs
+          .filter((d) => d.data()?.department !== cleanDepartment)
+          .map((d) => d.ref),
+      ];
+      for (let i = 0; i < refsToSync.length; i += 400) {
+        const chunk = refsToSync.slice(i, i + 400);
+        const syncBatch = writeBatch(db);
+        for (const ref of chunk) {
+          syncBatch.update(ref, {
+            department: cleanDepartment,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await syncBatch.commit();
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -745,17 +888,33 @@ export async function adminDeleteActivity(
 }
 
 export async function adminGrantAdminAccess(
-  worker: WorkerProfile
+  worker: WorkerProfile,
+  options?: {
+    role?: AdminRole;
+    assignedOffice?: string;
+    officeId?: string;
+  }
 ): Promise<void> {
   const path = `admins/${worker.uid}`;
+  const role: AdminRole = options?.role || 'main';
+  const cleanOffice = options?.assignedOffice?.trim().slice(0, 80);
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'admins', worker.uid), {
+    const adminPayload: Record<string, unknown> = {
       uid: worker.uid,
-      email: worker.email.trim().slice(0, 150),
+      email: worker.email.trim().toLowerCase().slice(0, 150),
       name: worker.fullName.trim().slice(0, 100),
+      role,
       createdAt: serverTimestamp(),
-    });
+    };
+    if (role === 'office_admin' && cleanOffice && cleanOffice.length >= 2) {
+      adminPayload.assignedOffice = cleanOffice;
+    }
+    if (options?.officeId) {
+      adminPayload.officeId = options.officeId.trim().slice(0, 128);
+    }
+
+    batch.set(doc(db, 'admins', worker.uid), adminPayload);
     if (worker.status !== 'approved') {
       batch.update(doc(db, 'workers', worker.uid), {
         status: 'approved',
@@ -767,7 +926,9 @@ export async function adminGrantAdminAccess(
       'admin_granted',
       'admins',
       worker.uid,
-      `Granted admin portal access to ${worker.fullName} (${worker.email})`
+      role === 'office_admin' && cleanOffice
+        ? `Granted Office Admin access (${cleanOffice}) to ${worker.fullName} (${worker.email})`
+        : `Granted Main Admin Portal access to ${worker.fullName} (${worker.email})`
     );
     await batch.commit();
   } catch (error) {
@@ -929,5 +1090,282 @@ export async function updateFieldWorkPlan(
     await updateDoc(doc(db, 'field_work_plans', planId), updatePayload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminSaveOffice(input: {
+  existingOffice?: OfficeRecord | null;
+  name: string;
+  description?: string;
+  adminUid?: string;
+  adminEmail: string;
+  adminName: string;
+  knownWorkers?: WorkerProfile[];
+  knownAdmins?: AdminUser[];
+}): Promise<OfficeRecord> {
+  const cleanName = input.name.trim().slice(0, 80);
+  const cleanDescription = (input.description || '').trim().slice(0, 200);
+  const cleanAdminEmail = input.adminEmail.trim().toLowerCase().slice(0, 150);
+  const cleanAdminName =
+    input.adminName.trim().slice(0, 100) ||
+    (cleanAdminEmail ? cleanAdminEmail.split('@')[0] : '');
+
+  if (cleanName.length < 2 || cleanName === UNASSIGNED_OFFICE) {
+    throw new Error('Please enter a valid Office name (at least 2 characters).');
+  }
+  if (!cleanAdminEmail || !cleanAdminEmail.includes('@') || cleanAdminEmail.length < 5) {
+    throw new Error('Please enter a valid Google email address for the Designated Office Admin.');
+  }
+  if (cleanAdminEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    throw new Error(
+      'The primary Main Administrator already has full access across all offices and cannot be restricted to a single office.'
+    );
+  }
+
+  const officeId =
+    input.existingOffice?.id ||
+    `off_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const path = `offices/${officeId}`;
+
+  // Ensure each Designated Office Admin is assigned to only one unique office
+  const existingEmailOffices = await getDocs(
+    query(collection(db, 'offices'), where('adminEmail', '==', cleanAdminEmail), limit(5))
+  );
+  const conflictOffice = existingEmailOffices.docs
+    .map((d) => d.data() as OfficeRecord)
+    .find((o) => o.id !== officeId);
+  if (conflictOffice) {
+    throw new Error(
+      `${cleanAdminEmail} is already the Designated Office Admin for "${conflictOffice.name}". Use a unique Google email for each Office.`
+    );
+  }
+
+  // Resolve matching UID from registered workers or admins if email matches
+  const matchedWorker = cleanAdminEmail
+    ? input.knownWorkers?.find(
+        (w) => w.email.trim().toLowerCase() === cleanAdminEmail
+      )
+    : undefined;
+  const matchedAdmin = cleanAdminEmail
+    ? input.knownAdmins?.find(
+        (a) => a.email.trim().toLowerCase() === cleanAdminEmail
+      )
+    : undefined;
+
+  const targetAdminUid = (
+    input.adminUid?.trim() ||
+    matchedWorker?.uid ||
+    matchedAdmin?.uid ||
+    ''
+  ).slice(0, 128);
+
+  if (
+    matchedAdmin &&
+    (!matchedAdmin.role || matchedAdmin.role === 'main') &&
+    matchedAdmin.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+  ) {
+    // Allow reassigning to office_admin explicitly only after revoking main role or proceed to update role cleanly
+  }
+
+  try {
+    const batch = writeBatch(db);
+    const oldOfficeName = input.existingOffice?.name || '';
+
+    // Revoke any previous designated admin tied to this office if changed or cleared
+    const previousAdminUids = new Set<string>();
+    if (
+      input.existingOffice?.adminUid &&
+      input.existingOffice.adminUid !== targetAdminUid
+    ) {
+      previousAdminUids.add(input.existingOffice.adminUid);
+    }
+    if (input.knownAdmins) {
+      for (const adm of input.knownAdmins) {
+        if (
+          adm.uid !== targetAdminUid &&
+          adm.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
+          (adm.officeId === officeId ||
+            (oldOfficeName && adm.assignedOffice === oldOfficeName))
+        ) {
+          previousAdminUids.add(adm.uid);
+        }
+      }
+    }
+    for (const oldUid of previousAdminUids) {
+      batch.delete(doc(db, 'admins', oldUid));
+    }
+
+    if (input.existingOffice) {
+      batch.update(doc(db, 'offices', officeId), {
+        name: cleanName,
+        description: cleanDescription,
+        adminUid: targetAdminUid,
+        adminEmail: cleanAdminEmail,
+        adminName: cleanAdminName,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(doc(db, 'offices', officeId), {
+        id: officeId,
+        name: cleanName,
+        description: cleanDescription,
+        adminUid: targetAdminUid,
+        adminEmail: cleanAdminEmail,
+        adminName: cleanAdminName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // If the designated admin already has a registered UID, immediately activate their office_admin record
+    if (targetAdminUid && cleanAdminEmail) {
+      const existingAdminDoc = input.knownAdmins?.find(
+        (a) => a.uid === targetAdminUid
+      );
+      if (existingAdminDoc) {
+        batch.update(doc(db, 'admins', targetAdminUid), {
+          email: cleanAdminEmail,
+          name: cleanAdminName,
+          role: 'office_admin',
+          assignedOffice: cleanName,
+          officeId,
+        });
+      } else {
+        batch.set(doc(db, 'admins', targetAdminUid), {
+          uid: targetAdminUid,
+          email: cleanAdminEmail,
+          name: cleanAdminName,
+          role: 'office_admin',
+          assignedOffice: cleanName,
+          officeId,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      if (matchedWorker && matchedWorker.department !== cleanName) {
+        batch.update(doc(db, 'workers', targetAdminUid), {
+          department: cleanName,
+          status: 'approved',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    appendAuditLogToBatch(
+      batch,
+      input.existingOffice ? 'office_updated' : 'office_created',
+      'offices',
+      officeId,
+      `${input.existingOffice ? 'Updated' : 'Created'} office "${cleanName}"${
+        cleanAdminEmail
+          ? ` with designated Office Admin ${cleanAdminName} (${cleanAdminEmail})`
+          : ' (no designated admin yet)'
+      }`
+    );
+
+    await batch.commit();
+
+    // If an existing office was renamed, propagate the new name to assigned workers & logs
+    if (oldOfficeName && oldOfficeName !== cleanName) {
+      const [wrkSnap, actSnap, planSnap] = await Promise.all([
+        getDocs(
+          query(collection(db, 'workers'), where('department', '==', oldOfficeName))
+        ),
+        getDocs(
+          query(
+            collection(db, 'field_activities'),
+            where('department', '==', oldOfficeName)
+          )
+        ),
+        getDocs(
+          query(
+            collection(db, 'field_work_plans'),
+            where('department', '==', oldOfficeName)
+          )
+        ),
+      ]);
+      const refsToRename = [
+        ...wrkSnap.docs.map((d) => d.ref),
+        ...actSnap.docs.map((d) => d.ref),
+        ...planSnap.docs.map((d) => d.ref),
+      ];
+      for (let i = 0; i < refsToRename.length; i += 400) {
+        const chunk = refsToRename.slice(i, i + 400);
+        const renameBatch = writeBatch(db);
+        for (const ref of chunk) {
+          renameBatch.update(ref, {
+            department: cleanName,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await renameBatch.commit();
+      }
+    }
+
+    return {
+      id: officeId,
+      name: cleanName,
+      description: cleanDescription,
+      adminUid: targetAdminUid,
+      adminEmail: cleanAdminEmail,
+      adminName: cleanAdminName,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchOfficesList(): Promise<OfficeRecord[]> {
+  const path = 'offices';
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    return snap.docs
+      .map((d) => d.data() as OfficeRecord)
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+}
+
+export async function adminDeleteOffice(
+  office: OfficeRecord,
+  knownAdmins?: AdminUser[]
+): Promise<void> {
+  const path = `offices/${office.id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'offices', office.id));
+
+    const uidsToRevoke = new Set<string>();
+    if (office.adminUid) {
+      uidsToRevoke.add(office.adminUid);
+    }
+    if (knownAdmins) {
+      for (const adm of knownAdmins) {
+        if (
+          adm.email.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
+          (adm.officeId === office.id ||
+            (office.name && adm.assignedOffice === office.name))
+        ) {
+          uidsToRevoke.add(adm.uid);
+        }
+      }
+    }
+
+    for (const uid of uidsToRevoke) {
+      batch.delete(doc(db, 'admins', uid));
+    }
+
+    appendAuditLogToBatch(
+      batch,
+      'office_deleted',
+      'offices',
+      office.id,
+      `Deleted office "${office.name}" (${office.id}) and revoked its designated office admin access`
+    );
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

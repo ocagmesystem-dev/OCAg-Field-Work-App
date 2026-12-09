@@ -53,6 +53,7 @@ import {
   updateQueuedActivityError,
 } from '../../lib/offlineQueue';
 import {
+  AdminRole,
   FieldActivity,
   FieldWorkPlan,
   PendingFieldWorkPlan,
@@ -82,6 +83,8 @@ interface WorkerPortalProps {
   email: string;
   displayName: string;
   isAdminUser: boolean;
+  adminRole?: AdminRole | null;
+  adminOffice?: string | null;
   workerProfile: WorkerProfile | null;
   onProfileChange: (profile: WorkerProfile) => void;
   onOpenAdminPortal: () => void;
@@ -107,6 +110,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   email,
   displayName,
   isAdminUser,
+  adminRole,
+  adminOffice,
   workerProfile,
   onProfileChange,
   onOpenAdminPortal,
@@ -662,6 +667,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
             email={email}
             displayName={displayName}
             isAdminUser={isAdminUser}
+            adminRole={adminRole}
+            adminOffice={adminOffice}
             existingProfile={workerProfile}
             onSaved={(saved) => {
               onProfileChange(saved);

@@ -21,12 +21,69 @@
           "minLength": 1,
           "maxLength": 100
         },
+        "role": {
+          "type": "string",
+          "enum": ["main", "office_admin"]
+        },
+        "assignedOffice": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "officeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
         }
       },
       "required": ["uid", "email", "name", "createdAt"]
+    },
+    "Office": {
+      "title": "Office",
+      "description": "Office / Program / Section manually configured by Main Admin with its designated Office Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "adminUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "adminEmail": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "adminName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "adminEmail", "adminName", "createdAt", "updatedAt"]
     },
     "WorkerProfile": {
       "title": "WorkerProfile",
@@ -424,7 +481,11 @@
   "firestore": {
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
-      "description": "Stores authorized administrator UIDs."
+      "description": "Stores authorized main and designated office administrator UIDs."
+    },
+    "/offices/{officeId}": {
+      "schema": { "$ref": "#/entities/Office" },
+      "description": "Stores manually added and configured OCA Offices along with their designated Office Admin."
     },
     "/workers/{workerId}": {
       "schema": { "$ref": "#/entities/WorkerProfile" },

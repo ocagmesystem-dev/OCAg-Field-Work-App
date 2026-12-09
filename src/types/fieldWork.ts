@@ -1,12 +1,34 @@
 export type WorkerStatus = 'pending' | 'approved' | 'suspended';
 export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
 export type GpsSource = 'gps' | 'approximate';
+export type AdminRole = 'main' | 'office_admin';
 
 export interface AdminUser {
   uid: string;
   email: string;
   name: string;
+  role?: AdminRole;
+  assignedOffice?: string;
+  officeId?: string;
   createdAt?: unknown;
+}
+
+export interface OfficeRecord {
+  id: string;
+  name: string;
+  description?: string;
+  adminUid?: string;
+  adminEmail: string;
+  adminName: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface AdminAccessContext {
+  isAdmin: boolean;
+  role: AdminRole | null;
+  assignedOffice: string | null;
+  officeId: string | null;
 }
 
 export interface WorkerProfile {

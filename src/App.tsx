@@ -11,14 +11,14 @@ import { StorageNoticeBanner } from './components/shared/StorageNoticeBanner';
 import {
   auth,
   CachedSessionData,
-  checkIsAdmin,
   clearCachedSession,
   fetchMyWorkerProfile,
   loadCachedSession,
+  resolveAdminAccess,
   saveCachedSession,
   signOutUser,
 } from './lib/firebase';
-import { WorkerProfile } from './types/fieldWork';
+import { AdminRole, WorkerProfile } from './types/fieldWork';
 
 const AdminPortal = lazy(() =>
   import('./components/admin/AdminPortal').then((m) => ({
@@ -87,6 +87,15 @@ function AppContent() {
   const [isAdminUser, setIsAdminUser] = useState(
     () => initialCached?.isAdminUser ?? false
   );
+  const [adminRole, setAdminRole] = useState<AdminRole | null>(
+    () => initialCached?.adminRole ?? null
+  );
+  const [adminOffice, setAdminOffice] = useState<string | null>(
+    () => initialCached?.adminOffice ?? null
+  );
+  const [adminOfficeId, setAdminOfficeId] = useState<string | null>(
+    () => initialCached?.adminOfficeId ?? null
+  );
   const [workerProfile, setWorkerProfile] = useState<WorkerProfile | null>(
     () => initialCached?.workerProfile ?? null
   );
@@ -150,6 +159,9 @@ function AppContent() {
           setUser(null);
           setOfflineSession(cached);
           setIsAdminUser(cached.isAdminUser);
+          setAdminRole(cached.adminRole ?? null);
+          setAdminOffice(cached.adminOffice ?? null);
+          setAdminOfficeId(cached.adminOfficeId ?? null);
           setWorkerProfile(cached.workerProfile);
           setAuthReady(true);
           return;
@@ -157,6 +169,9 @@ function AppContent() {
         setUser(null);
         setOfflineSession(null);
         setIsAdminUser(false);
+        setAdminRole(null);
+        setAdminOffice(null);
+        setAdminOfficeId(null);
         setWorkerProfile(null);
         setAuthReady(true);
         return;
@@ -168,13 +183,20 @@ function AppContent() {
       // Immediately seed from cache for matching UID so offline / slow networks render smoothly
       if (cached && cached.uid === firebaseUser.uid) {
         setIsAdminUser(cached.isAdminUser);
+        setAdminRole(cached.adminRole ?? null);
+        setAdminOffice(cached.adminOffice ?? null);
+        setAdminOfficeId(cached.adminOfficeId ?? null);
         setWorkerProfile(cached.workerProfile);
       }
 
       setLoadingContext(!cached || cached.uid !== firebaseUser.uid);
       try {
-        const [adminFlag, profile] = await Promise.all([
-          checkIsAdmin(firebaseUser.uid, firebaseUser.email),
+        const [adminCtx, profile] = await Promise.all([
+          resolveAdminAccess(
+            firebaseUser.uid,
+            firebaseUser.email,
+            firebaseUser.displayName
+          ),
           fetchMyWorkerProfile(firebaseUser.uid),
         ]);
         const resolvedProfile =
@@ -183,14 +205,20 @@ function AppContent() {
             ? cached.workerProfile
             : null);
 
-        setIsAdminUser(adminFlag);
+        setIsAdminUser(adminCtx.isAdmin);
+        setAdminRole(adminCtx.role);
+        setAdminOffice(adminCtx.assignedOffice);
+        setAdminOfficeId(adminCtx.officeId);
         setWorkerProfile(resolvedProfile);
 
         saveCachedSession({
           uid: firebaseUser.uid,
           email: firebaseUser.email || '',
           displayName: firebaseUser.displayName || '',
-          isAdminUser: adminFlag,
+          isAdminUser: adminCtx.isAdmin,
+          adminRole: adminCtx.role,
+          adminOffice: adminCtx.assignedOffice,
+          adminOfficeId: adminCtx.officeId,
           workerProfile: resolvedProfile,
         });
       } catch {
@@ -208,6 +236,9 @@ function AppContent() {
     setOfflineSession(null);
     setWorkerProfile(null);
     setIsAdminUser(false);
+    setAdminRole(null);
+    setAdminOffice(null);
+    setAdminOfficeId(null);
     await signOutUser();
   };
 
@@ -306,6 +337,8 @@ function AppContent() {
       >
         <AdminPortal
           adminEmail={activeEmail}
+          adminRole={adminRole || 'main'}
+          adminOffice={adminOffice}
           onSwitchToWorkerApp={() => navigatePath('/')}
         />
       </Suspense>
@@ -321,6 +354,8 @@ function AppContent() {
         email={activeEmail}
         displayName={activeDisplayName}
         isAdminUser={isAdminUser}
+        adminRole={adminRole}
+        adminOffice={adminOffice}
         workerProfile={workerProfile}
         onProfileChange={(next) => {
           setWorkerProfile(next);
@@ -330,6 +365,9 @@ function AppContent() {
               email: activeEmail,
               displayName: activeDisplayName,
               isAdminUser,
+              adminRole,
+              adminOffice,
+              adminOfficeId,
               workerProfile: next,
             });
           }

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -12,7 +12,6 @@ import {
 import {
   CITY_AGRICULTURIST_OFFICE,
   isAssignedOffice,
-  OCA_OFFICES,
   UNASSIGNED_OFFICE,
 } from '../../data/maasinBarangays';
 import {
@@ -20,8 +19,8 @@ import {
   MAX_PHOTO_FILE_SIZE_MB,
   safeJpegDataUrl,
 } from '../../lib/cameraGps';
-import { registerWorkerProfile } from '../../lib/firebase';
-import { WorkerProfile } from '../../types/fieldWork';
+import { fetchOfficesList, registerWorkerProfile } from '../../lib/firebase';
+import { AdminRole, WorkerProfile } from '../../types/fieldWork';
 import {
   BarangayCoverageDropdown,
   MAX_COVERAGE_BARANGAYS,
@@ -33,6 +32,8 @@ interface WorkerRegistrationCardProps {
   email: string;
   displayName: string;
   isAdminUser: boolean;
+  adminRole?: AdminRole | null;
+  adminOffice?: string | null;
   existingProfile: WorkerProfile | null;
   onSaved: (profile: WorkerProfile) => void;
   onClose?: () => void;
@@ -43,10 +44,16 @@ export const WorkerRegistrationCard: React.FC<WorkerRegistrationCardProps> = ({
   email,
   displayName,
   isAdminUser,
+  adminRole,
+  adminOffice,
   existingProfile,
   onSaved,
   onClose,
 }) => {
+  const isMainAdminUser = isAdminUser && adminRole !== 'office_admin';
+  const isLockedOfficeAdmin =
+    isAdminUser && adminRole === 'office_admin' && Boolean(adminOffice);
+
   const [fullName, setFullName] = useState(
     existingProfile?.fullName || displayName || ''
   );
@@ -57,9 +64,25 @@ export const WorkerRegistrationCard: React.FC<WorkerRegistrationCardProps> = ({
     existingProfile?.designation || 'Agricultural Field Technician'
   );
   const [department, setDepartment] = useState(
-    existingProfile?.department ||
-      (isAdminUser ? CITY_AGRICULTURIST_OFFICE : UNASSIGNED_OFFICE)
+    isLockedOfficeAdmin
+      ? adminOffice!
+      : existingProfile?.department ||
+          (isMainAdminUser ? CITY_AGRICULTURIST_OFFICE : UNASSIGNED_OFFICE)
   );
+  const [createdOfficeNames, setCreatedOfficeNames] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!isMainAdminUser) return;
+    let active = true;
+    fetchOfficesList().then((list) => {
+      if (active) {
+        setCreatedOfficeNames(list.map((o) => o.name).filter(Boolean));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isMainAdminUser]);
   const [contactNumber, setContactNumber] = useState(
     existingProfile?.contactNumber || ''
   );
@@ -141,13 +164,17 @@ export const WorkerRegistrationCard: React.FC<WorkerRegistrationCardProps> = ({
         fullName,
         employeeId,
         designation,
-        department: isAdminUser
-          ? department
-          : existingProfile?.department || UNASSIGNED_OFFICE,
+        department: isLockedOfficeAdmin
+          ? adminOffice!
+          : isMainAdminUser
+            ? department
+            : existingProfile?.department || UNASSIGNED_OFFICE,
         contactNumber,
         assignedZone: selectedBarangays.join(', '),
         profilePhotoData,
         isAdminUser,
+        adminRole,
+        adminOffice,
         existingProfile,
       });
       setSavedNotice(
@@ -386,30 +413,44 @@ export const WorkerRegistrationCard: React.FC<WorkerRegistrationCardProps> = ({
             </label>
             <span
               className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${
-                isAssignedOffice(existingProfile?.department || (isAdminUser ? department : ''))
+                isAssignedOffice(
+                  isLockedOfficeAdmin
+                    ? adminOffice
+                    : existingProfile?.department || (isMainAdminUser ? department : '')
+                )
                   ? 'bg-teal-50 border-teal-200 text-teal-800'
                   : 'bg-amber-50 border-amber-200 text-amber-800'
               }`}
             >
-              {isAdminUser
-                ? department
-                : existingProfile?.department || UNASSIGNED_OFFICE}
+              {isLockedOfficeAdmin
+                ? adminOffice
+                : isMainAdminUser
+                  ? department
+                  : existingProfile?.department || UNASSIGNED_OFFICE}
             </span>
           </div>
 
-          {isAdminUser ? (
+          {isMainAdminUser ? (
             <select
               value={department}
               onChange={(e) => setDepartment(e.target.value)}
               className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
             >
               <option value={UNASSIGNED_OFFICE}>{UNASSIGNED_OFFICE}</option>
-              {OCA_OFFICES.map((office) => (
-                <option key={office} value={office}>
-                  {office}
-                </option>
-              ))}
+              <option value={CITY_AGRICULTURIST_OFFICE}>{CITY_AGRICULTURIST_OFFICE}</option>
+              {createdOfficeNames
+                .filter((office) => office !== CITY_AGRICULTURIST_OFFICE)
+                .map((office) => (
+                  <option key={office} value={office}>
+                    {office}
+                  </option>
+                ))}
             </select>
+          ) : isLockedOfficeAdmin ? (
+            <p className="text-xs text-slate-600">
+              As a Designated Office Admin, your profile is locked to{' '}
+              <span className="font-semibold text-slate-800">{adminOffice}</span>.
+            </p>
           ) : (
             <p className="text-xs text-slate-600">
               {isAssignedOffice(existingProfile?.department)

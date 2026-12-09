@@ -5,6 +5,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  where,
 } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -37,7 +38,6 @@ import {
   CITY_AGRICULTURIST_OFFICE,
   isAssignedOffice,
   MAASIN_BARANGAYS,
-  OCA_OFFICES,
   resolveWorkerOffice,
   UNASSIGNED_OFFICE,
 } from '../../data/maasinBarangays';
@@ -61,9 +61,11 @@ import {
   switchGoogleAccount,
 } from '../../lib/firebase';
 import {
+  AdminRole,
   AdminUser,
   FieldActivity,
   FieldWorkPlan,
+  OfficeRecord,
   WorkerProfile,
   WorkerStatus,
 } from '../../types/fieldWork';
@@ -77,22 +79,31 @@ import { FlaggedNotificationsBell } from '../shared/FlaggedNotificationsBell';
 import { PhotoInspectorModal } from '../shared/PhotoInspectorModal';
 import { PWAInstallButton } from '../shared/PWAInstallButton';
 import { MaasinPhotoMap } from './MaasinPhotoMap';
+import { OfficesManagementPanel } from './OfficesManagementPanel';
 import { ReportsAnalyticsPanel } from './ReportsAnalyticsPanel';
 
-type AdminSection = 'reports' | 'map' | 'workers' | 'plan' | 'calendar';
+type AdminSection = 'reports' | 'map' | 'workers' | 'offices' | 'plan' | 'calendar';
 
 interface AdminPortalProps {
   adminEmail: string;
+  adminRole?: AdminRole;
+  adminOffice?: string | null;
   onSwitchToWorkerApp: () => void;
 }
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({
   adminEmail,
+  adminRole = 'main',
+  adminOffice = null,
   onSwitchToWorkerApp,
 }) => {
+  const isMainAdmin = adminRole !== 'office_admin';
+  const lockedOffice = !isMainAdmin && adminOffice ? adminOffice : null;
+
   const [section, setSection] = useState<AdminSection>('reports');
   const [workers, setWorkers] = useState<WorkerProfile[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>([]);
+  const [offices, setOffices] = useState<OfficeRecord[]>([]);
   const [activities, setActivities] = useState<FieldActivity[]>([]);
   const [plans, setPlans] = useState<FieldWorkPlan[]>([]);
   const [loading, setLoading] = useState(true);
@@ -107,7 +118,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [switchingAccount, setSwitchingAccount] = useState(false);
 
   // Filters & Office Data Segregation
-  const [filterOffice, setFilterOffice] = useState('all');
+  const [filterOffice, setFilterOffice] = useState(() => lockedOffice || 'all');
   const [searchText, setSearchText] = useState('');
   const [filterBarangay, setFilterBarangay] = useState('all');
   const [filterWorkerId, setFilterWorkerId] = useState('all');
@@ -121,11 +132,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [workerSearchText, setWorkerSearchText] = useState('');
   const [approvingWorker, setApprovingWorker] = useState<WorkerProfile | null>(null);
   const [approveOffice, setApproveOffice] = useState('');
-  const [approveCustomOffice, setApproveCustomOffice] = useState('');
   const [approveError, setApproveError] = useState('');
   const [approvingBusy, setApprovingBusy] = useState(false);
   const [editingWorker, setEditingWorker] = useState<WorkerProfile | null>(null);
-  const [editCustomOffice, setEditCustomOffice] = useState('');
   const [editWorkerError, setEditWorkerError] = useState('');
   const [savingWorker, setSavingWorker] = useState(false);
   const [deletingWorker, setDeletingWorker] = useState<WorkerProfile | null>(null);
@@ -157,10 +166,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [dtrWorkerId, setDtrWorkerId] = useState('');
   const [calendarSubView, setCalendarSubView] = useState<'calendar' | 'dtr'>('calendar');
 
-  // Real-time Firestore listeners for Workers, Admins & Field Activities
+  useEffect(() => {
+    if (lockedOffice) {
+      setFilterOffice(lockedOffice);
+      if (section === 'offices') {
+        setSection('reports');
+      }
+    }
+  }, [lockedOffice, section]);
+
+  // Real-time Firestore listeners (strictly office-scoped when Designated Office Admin)
   useEffect(() => {
     setLoading(true);
-    const workersQuery = query(collection(db, 'workers'), limit(200));
+    setListenerError('');
+
+    const workersQuery = lockedOffice
+      ? query(
+          collection(db, 'workers'),
+          where('department', '==', lockedOffice),
+          limit(200)
+        )
+      : query(collection(db, 'workers'), limit(200));
+
     const unsubWorkers = onSnapshot(
       workersQuery,
       (snap) => {
@@ -177,24 +204,56 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       }
     );
 
-    const adminsQuery = query(collection(db, 'admins'), limit(50));
-    const unsubAdmins = onSnapshot(
-      adminsQuery,
+    let unsubAdmins: (() => void) | undefined;
+    if (isMainAdmin) {
+      const adminsQuery = query(collection(db, 'admins'), limit(100));
+      unsubAdmins = onSnapshot(
+        adminsQuery,
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as AdminUser);
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          setAdminUsers(list);
+        },
+        (err) => {
+          console.error('Admins listener error:', err);
+        }
+      );
+    } else {
+      setAdminUsers([]);
+    }
+
+    const officesQuery = lockedOffice
+      ? query(
+          collection(db, 'offices'),
+          where('name', '==', lockedOffice),
+          limit(10)
+        )
+      : query(collection(db, 'offices'), limit(100));
+
+    const unsubOffices = onSnapshot(
+      officesQuery,
       (snap) => {
-        const list = snap.docs.map((d) => d.data() as AdminUser);
+        const list = snap.docs.map((d) => d.data() as OfficeRecord);
         list.sort((a, b) => a.name.localeCompare(b.name));
-        setAdminUsers(list);
+        setOffices(list);
       },
       (err) => {
-        console.error('Admins listener error:', err);
+        console.error('Offices listener error:', err);
       }
     );
 
-    const activitiesQuery = query(
-      collection(db, 'field_activities'),
-      orderBy('activityDate', 'desc'),
-      limit(400)
-    );
+    const activitiesQuery = lockedOffice
+      ? query(
+          collection(db, 'field_activities'),
+          where('department', '==', lockedOffice),
+          limit(400)
+        )
+      : query(
+          collection(db, 'field_activities'),
+          orderBy('activityDate', 'desc'),
+          limit(400)
+        );
+
     const unsubActivities = onSnapshot(
       activitiesQuery,
       (snap) => {
@@ -214,11 +273,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       }
     );
 
-    const plansQuery = query(
-      collection(db, 'field_work_plans'),
-      orderBy('planDate', 'desc'),
-      limit(400)
-    );
+    const plansQuery = lockedOffice
+      ? query(
+          collection(db, 'field_work_plans'),
+          where('department', '==', lockedOffice),
+          limit(400)
+        )
+      : query(
+          collection(db, 'field_work_plans'),
+          orderBy('planDate', 'desc'),
+          limit(400)
+        );
+
     const unsubPlans = onSnapshot(
       plansQuery,
       (snap) => {
@@ -235,11 +301,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
     return () => {
       unsubWorkers();
-      unsubAdmins();
+      if (unsubAdmins) unsubAdmins();
+      unsubOffices();
       unsubActivities();
       unsubPlans();
     };
-  }, []);
+  }, [isMainAdmin, lockedOffice]);
 
   const workerByUid = useMemo(() => {
     const map = new Map<string, WorkerProfile>();
@@ -290,20 +357,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   }, [officeFilteredWorkers, dtrWorkerId]);
 
   // Collect all distinct offices and live counts for fast Office segregation
-  const officeSummaryList = useMemo(() => {
+  const officeStatsMap = useMemo(() => {
     const stats = new Map<
       string,
-      { office: string; workersCount: number; activitiesCount: number }
+      { workersCount: number; activitiesCount: number }
     >();
     const ensure = (office: string) => {
       let item = stats.get(office);
       if (!item) {
-        item = { office, workersCount: 0, activitiesCount: 0 };
+        item = { workersCount: 0, activitiesCount: 0 };
         stats.set(office, item);
       }
       return item;
     };
 
+    for (const off of offices) {
+      if (off.name) ensure(off.name);
+    }
     for (const w of workers) {
       ensure(resolveWorkerOffice(w.department)).workersCount++;
     }
@@ -313,23 +383,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         : resolveWorkerOffice(workerByUid.get(act.workerId)?.department);
       ensure(office).activitiesCount++;
     }
+    return stats;
+  }, [offices, workers, activities, workerByUid]);
 
-    return Array.from(stats.values()).sort((a, b) => {
-      if (a.office === UNASSIGNED_OFFICE) return -1;
-      if (b.office === UNASSIGNED_OFFICE) return 1;
-      return a.office.localeCompare(b.office);
-    });
-  }, [workers, activities, workerByUid]);
+  const officeSummaryList = useMemo(() => {
+    return Array.from(officeStatsMap.entries())
+      .map(([office, counts]) => ({ office, ...counts }))
+      .sort((a, b) => {
+        if (a.office === UNASSIGNED_OFFICE) return -1;
+        if (b.office === UNASSIGNED_OFFICE) return 1;
+        return a.office.localeCompare(b.office);
+      });
+  }, [officeStatsMap]);
 
   const selectableOffices = useMemo(() => {
-    const set = new Set<string>(OCA_OFFICES);
-    for (const item of officeSummaryList) {
-      if (item.office !== UNASSIGNED_OFFICE) {
-        set.add(item.office);
+    const set = new Set<string>();
+    for (const off of offices) {
+      if (off.name && off.name !== UNASSIGNED_OFFICE) {
+        set.add(off.name);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [officeSummaryList]);
+  }, [offices]);
 
   const officeFilteredPlans = useMemo(() => {
     if (filterOffice === 'all') return plans;
@@ -558,17 +633,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const openApproveModal = (worker: WorkerProfile) => {
     setApproveError('');
     setApprovingWorker(worker);
+    if (lockedOffice) {
+      setApproveOffice(lockedOffice);
+      return;
+    }
     if (isAssignedOffice(worker.department)) {
-      if (OCA_OFFICES.includes(worker.department)) {
-        setApproveOffice(worker.department);
-        setApproveCustomOffice('');
-      } else {
-        setApproveOffice('__custom__');
-        setApproveCustomOffice(worker.department);
-      }
+      setApproveOffice(worker.department);
     } else {
-      setApproveOffice('');
-      setApproveCustomOffice('');
+      setApproveOffice(selectableOffices.length === 1 ? selectableOffices[0] : '');
     }
   };
 
@@ -577,13 +649,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (!approvingWorker) return;
     setApproveError('');
 
-    const chosenOffice =
-      approveOffice === '__custom__'
-        ? approveCustomOffice.trim()
-        : approveOffice.trim();
+    const chosenOffice = lockedOffice ? lockedOffice : approveOffice.trim();
     if (chosenOffice.length < 2 || chosenOffice === UNASSIGNED_OFFICE) {
       setApproveError(
-        'Please assign an Office / Program before approving this registrant.'
+        selectableOffices.length === 0
+          ? 'No unique offices have been added yet. Create an Office in the Offices tab first.'
+          : 'Please select an Office before approving this registrant.'
       );
       return;
     }
@@ -591,15 +662,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setApprovingBusy(true);
     setWorkerControlFeedback(null);
     try {
-      await adminUpdateWorkerAccess(approvingWorker.uid, {
-        status: 'approved',
-        employeeId: approvingWorker.employeeId,
-        designation: approvingWorker.designation,
-        department: chosenOffice,
-        assignedZone: approvingWorker.assignedZone,
-        fullName: approvingWorker.fullName,
-        contactNumber: approvingWorker.contactNumber,
-      });
+      await adminUpdateWorkerAccess(
+        approvingWorker.uid,
+        {
+          status: 'approved',
+          employeeId: approvingWorker.employeeId,
+          designation: approvingWorker.designation,
+          department: chosenOffice,
+          assignedZone: approvingWorker.assignedZone,
+          fullName: approvingWorker.fullName,
+          contactNumber: approvingWorker.contactNumber,
+        },
+        { syncHistoricalRecords: isMainAdmin }
+      );
       setWorkerControlFeedback({
         type: 'ok',
         text: `Approved ${approvingWorker.fullName} and assigned to ${chosenOffice}.`,
@@ -649,19 +724,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     worker: WorkerProfile,
     nextOffice: string
   ) => {
+    if (!isMainAdmin) return;
     const cleanOffice = nextOffice.trim();
     if (cleanOffice.length < 2) return;
     setWorkerControlFeedback(null);
     try {
-      await adminUpdateWorkerAccess(worker.uid, {
-        status: worker.status,
-        employeeId: worker.employeeId,
-        designation: worker.designation,
-        department: cleanOffice,
-        assignedZone: worker.assignedZone,
-        fullName: worker.fullName,
-        contactNumber: worker.contactNumber,
-      });
+      await adminUpdateWorkerAccess(
+        worker.uid,
+        {
+          status: worker.status,
+          employeeId: worker.employeeId,
+          designation: worker.designation,
+          department: cleanOffice,
+          assignedZone: worker.assignedZone,
+          fullName: worker.fullName,
+          contactNumber: worker.contactNumber,
+        },
+        { syncHistoricalRecords: true }
+      );
       setWorkerControlFeedback({
         type: 'ok',
         text: `Assigned ${worker.fullName} to ${cleanOffice}.`,
@@ -731,17 +811,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       return;
     }
 
-    const resolvedOffice =
-      editingWorker.department === '__custom__'
-        ? editCustomOffice.trim()
-        : editingWorker.department.trim();
+    const resolvedOffice = lockedOffice
+      ? lockedOffice
+      : editingWorker.department.trim();
     if (resolvedOffice.length < 2) {
-      setEditWorkerError('Please select or enter an Assigned Office (at least 2 characters).');
+      setEditWorkerError('Please select an Assigned Office (at least 2 characters).');
       return;
     }
     if (editingWorker.status === 'approved' && resolvedOffice === UNASSIGNED_OFFICE) {
       setEditWorkerError(
-        'Please assign an Office / Program before setting status to Approved.'
+        'Please assign an Office before setting status to Approved.'
       );
       return;
     }
@@ -753,21 +832,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setSavingWorker(true);
     setWorkerControlFeedback(null);
     try {
-      await adminUpdateWorkerAccess(editingWorker.uid, {
-        status: editingWorker.status,
-        employeeId: editingWorker.employeeId,
-        designation: editingWorker.designation,
-        department: resolvedOffice,
-        assignedZone: zone,
-        fullName: editingWorker.fullName,
-        contactNumber: editingWorker.contactNumber,
-      });
+      await adminUpdateWorkerAccess(
+        editingWorker.uid,
+        {
+          status: editingWorker.status,
+          employeeId: editingWorker.employeeId,
+          designation: editingWorker.designation,
+          department: resolvedOffice,
+          assignedZone: zone,
+          fullName: editingWorker.fullName,
+          contactNumber: editingWorker.contactNumber,
+        },
+        { syncHistoricalRecords: isMainAdmin }
+      );
       setWorkerControlFeedback({
         type: 'ok',
         text: `Saved changes for ${editingWorker.fullName} (${resolvedOffice}).`,
       });
       setEditingWorker(null);
-      setEditCustomOffice('');
     } catch (err) {
       setEditWorkerError(
         err instanceof Error ? err.message : 'Failed to save worker profile.'
@@ -929,8 +1011,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <div className="font-display text-sm font-bold tracking-tight text-white leading-snug">
                 Office of the City Agriculturist Fieldwork APP
               </div>
-              <div className="text-xs text-[#E9CA79] font-medium mt-0.5">
-                Admin Operations Portal
+              <div className="text-xs text-[#E9CA79] font-medium mt-0.5 truncate">
+                {isMainAdmin ? 'Main Admin Portal' : `${lockedOffice} Admin`}
               </div>
             </div>
           </div>
@@ -981,6 +1063,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 </span>
               )}
             </button>
+
+            {isMainAdmin && (
+              <button
+                type="button"
+                onClick={() => setSection('offices')}
+                className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-between gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
+                  section === 'offices'
+                    ? 'bg-[#166B1A] text-white border border-[#F0B418]/60 shadow-xs'
+                    : 'text-emerald-100/85 hover:bg-[#145318] hover:text-white'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <Building2 className={`w-4 h-4 ${section === 'offices' ? 'text-[#F0B418]' : ''}`} />
+                  Offices
+                </span>
+                {offices.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#18592A] text-[#E9CA79] text-[10px] font-bold tabular-nums">
+                    {offices.length}
+                  </span>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -1047,7 +1151,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         {/* Top Bar Contract */}
         <header className="no-print h-14 bg-white border-b border-[#D9E2D6] px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="text-sm font-semibold text-[#0F1F14] truncate">
-            Admin Console /{' '}
+            {isMainAdmin ? 'Admin Console' : `${lockedOffice} Console`} /{' '}
             <span className="text-[#166B1A]">
               {section === 'reports'
                 ? 'Real-Time Field Reports'
@@ -1055,9 +1159,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   ? 'Uploaded Photo Locations'
                   : section === 'workers'
                     ? 'Worker Registration & Access'
-                    : section === 'plan'
-                      ? 'Field Work Plan — Calendar of Activities'
-                      : 'Monthly Calendar & Field Work Activities'}
+                    : section === 'offices'
+                      ? 'Offices & Designated Admins'
+                      : section === 'plan'
+                        ? 'Field Work Plan — Calendar of Activities'
+                        : 'Monthly Calendar & Field Work Activities'}
             </span>
           </div>
 
@@ -1110,92 +1216,113 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           )}
 
-          {/* Office Data Segregation Strip */}
-          <section className="no-print bg-gradient-to-r from-[#F5FAF4] via-white to-[#FEF9E7]/85 border border-[#CBDAC7] rounded-2xl p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] flex items-center justify-center shrink-0">
-                  <Building2 className="w-4 h-4 text-[#166B1A]" />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-[#0F1F14]">
-                    Office Data Segregation
+          {/* Office Data Segregation Strip (Main Admin) or Locked Office Scope Banner (Designated Office Admin) */}
+          {isMainAdmin ? (
+            <section className="no-print bg-gradient-to-r from-[#F5FAF4] via-white to-[#FEF9E7]/85 border border-[#CBDAC7] rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] flex items-center justify-center shrink-0">
+                    <Building2 className="w-4 h-4 text-[#166B1A]" />
                   </div>
-                  <p className="text-[11px] text-slate-600">
-                    Isolate reports, map markers, workers, plans, and CSV exports by assigned Office.
-                  </p>
+                  <div>
+                    <div className="text-xs font-bold text-[#0F1F14]">
+                      Office Data Segregation
+                    </div>
+                    <p className="text-[11px] text-slate-600">
+                      Isolate reports, map markers, workers, plans, and CSV exports by assigned Office.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={filterOffice}
+                    onChange={(e) => setFilterOffice(e.target.value)}
+                    aria-label="Segregate portal data by Office"
+                    className="min-h-[38px] rounded-xl border border-[#CBDAC7] px-3 py-1.5 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                  >
+                    <option value="all">
+                      All Offices ({workers.length} staff · {activities.length} logs)
+                    </option>
+                    <option value={UNASSIGNED_OFFICE}>
+                      {UNASSIGNED_OFFICE}
+                    </option>
+                    {selectableOffices.map((office) => (
+                      <option key={office} value={office}>
+                        {office}
+                      </option>
+                    ))}
+                  </select>
+                  {filterOffice !== 'all' && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterOffice('all')}
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#CBDAC7] bg-white text-xs font-medium text-[#145318] hover:bg-[#EFF7EF]"
+                    >
+                      Show All Offices
+                    </button>
+                  )}
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  value={filterOffice}
-                  onChange={(e) => setFilterOffice(e.target.value)}
-                  aria-label="Segregate portal data by Office"
-                  className="min-h-[38px] rounded-xl border border-[#CBDAC7] px-3 py-1.5 text-xs font-medium text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
-                >
-                  <option value="all">
-                    All Offices ({workers.length} staff · {activities.length} logs)
-                  </option>
-                  <option value={UNASSIGNED_OFFICE}>
-                    {UNASSIGNED_OFFICE}
-                  </option>
-                  {selectableOffices.map((office) => (
-                    <option key={office} value={office}>
-                      {office}
-                    </option>
-                  ))}
-                </select>
-                {filterOffice !== 'all' && (
+              {officeSummaryList.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#E3EAE0]">
                   <button
                     type="button"
                     onClick={() => setFilterOffice('all')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-[#CBDAC7] bg-white text-xs font-medium text-[#145318] hover:bg-[#EFF7EF]"
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors tabular-nums ${
+                      filterOffice === 'all'
+                        ? 'bg-[#0C3B1A] text-white'
+                        : 'bg-[#EFF4EC] text-[#145318] hover:bg-[#DFEAD9]'
+                    }`}
                   >
-                    Show All Offices
+                    All ({workers.length})
                   </button>
-                )}
+                  {officeSummaryList.map((item) => {
+                    const isActive = filterOffice === item.office;
+                    const isPendingOffice = item.office === UNASSIGNED_OFFICE;
+                    return (
+                      <button
+                        key={item.office}
+                        type="button"
+                        onClick={() =>
+                          setFilterOffice(isActive ? 'all' : item.office)
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors tabular-nums ${
+                          isActive
+                            ? 'bg-[#166B1A] border-[#166B1A] text-white'
+                            : isPendingOffice
+                              ? 'bg-[#FEF9E7] border-[#E9CA79] text-[#784905] hover:bg-[#FCF0C7]'
+                              : 'bg-white border-[#D9E2D6] text-slate-700 hover:bg-[#F5F9F2]'
+                        }`}
+                      >
+                        {item.office} · {item.workersCount}w / {item.activitiesCount}l
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : (
+            <section className="no-print bg-gradient-to-r from-[#EFF7EF] via-white to-[#FEF9E7]/85 border border-[#BBD9BC] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#166B1A] text-white flex items-center justify-center shrink-0">
+                  <Building2 className="w-4 h-4 text-[#F0B418]" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-[#0C3B1A]">
+                    Designated Office Admin · {lockedOffice}
+                  </div>
+                  <p className="text-[11px] text-[#2F5E34]">
+                    Access is restricted exclusively to workers, field activities, map pins, field work plans, and DTR records within {lockedOffice}.
+                  </p>
+                </div>
               </div>
-            </div>
-
-            {officeSummaryList.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#E3EAE0]">
-                <button
-                  type="button"
-                  onClick={() => setFilterOffice('all')}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors tabular-nums ${
-                    filterOffice === 'all'
-                      ? 'bg-[#0C3B1A] text-white'
-                      : 'bg-[#EFF4EC] text-[#145318] hover:bg-[#DFEAD9]'
-                  }`}
-                >
-                  All ({workers.length})
-                </button>
-                {officeSummaryList.map((item) => {
-                  const isActive = filterOffice === item.office;
-                  const isPendingOffice = item.office === UNASSIGNED_OFFICE;
-                  return (
-                    <button
-                      key={item.office}
-                      type="button"
-                      onClick={() =>
-                        setFilterOffice(isActive ? 'all' : item.office)
-                      }
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors tabular-nums ${
-                        isActive
-                          ? 'bg-[#166B1A] border-[#166B1A] text-white'
-                          : isPendingOffice
-                            ? 'bg-[#FEF9E7] border-[#E9CA79] text-[#784905] hover:bg-[#FCF0C7]'
-                            : 'bg-white border-[#D9E2D6] text-slate-700 hover:bg-[#F5F9F2]'
-                      }`}
-                    >
-                      {item.office} · {item.workersCount}w / {item.activitiesCount}l
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+              <span className="px-3 py-1 rounded-lg bg-[#EFF7EF] border border-[#BBD9BC] text-[11px] font-semibold text-[#145318] shrink-0">
+                Office-Scoped Access
+              </span>
+            </section>
+          )}
 
           {/* 4-Column KPI Row — Logo Color Palette Cards */}
           <section className="no-print grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1315,9 +1442,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 loading={loading}
                 filterOffice={filterOffice}
                 resolveActivityOffice={resolveActivityOffice}
-                onSelectOffice={(office) =>
-                  setFilterOffice((prev) => (prev === office ? 'all' : office))
-                }
+                onSelectOffice={(office) => {
+                  if (isMainAdmin) {
+                    setFilterOffice((prev) => (prev === office ? 'all' : office));
+                  }
+                }}
                 onSelectBarangay={(barangay) =>
                   setFilterBarangay((prev) => (prev === barangay ? 'all' : barangay))
                 }
@@ -1585,130 +1714,141 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           {/* SECTION 3: WORKERS & ACCESS CONTROL */}
           {section === 'workers' && (
             <div className="space-y-6">
-              {/* Administrator Accounts Panel */}
-              <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-bold text-[#0F1F14] flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-[#166B1A]" />
-                      Administrator Accounts ({1 + secondaryAdmins.length})
-                    </h2>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      Choose another registered user account to grant Admin Portal access, or switch your active Google account.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleSwitchAdminAccount}
-                    disabled={switchingAccount}
-                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] text-xs font-medium text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap shrink-0"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${switchingAccount ? 'animate-spin' : ''}`} />
-                    Switch Admin Account
-                  </button>
-                </div>
-
-                {/* Choose another user account to promote */}
-                <div className="bg-[#F5F9F2] border border-[#CBDAC7] rounded-xl p-4 space-y-2.5">
-                  <label className="block text-xs font-semibold text-[#145318]">
-                    Choose Another Admin User Account
-                  </label>
-                  <div className="flex flex-col sm:flex-row gap-2.5">
-                    <select
-                      value={selectedAdminCandidateUid}
-                      onChange={(e) => setSelectedAdminCandidateUid(e.target.value)}
-                      className="flex-1 min-h-[42px] rounded-xl border border-[#CBDAC7] px-3 py-2 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
-                    >
-                      <option value="">
-                        {eligibleAdminCandidates.length > 0
-                          ? 'Select a registered user account to grant Admin access...'
-                          : 'No other registered user accounts available yet'}
-                      </option>
-                      {eligibleAdminCandidates.map((w) => (
-                        <option key={w.uid} value={w.uid}>
-                          {w.fullName} — {w.email} ({w.employeeId} · {w.status})
-                        </option>
-                      ))}
-                    </select>
+              {/* Administrator Accounts Panel (Main Admin Only) */}
+              {isMainAdmin && (
+                <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-4">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-bold text-[#0F1F14] flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-[#166B1A]" />
+                        Administrator Accounts ({1 + secondaryAdmins.length})
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Choose another registered user account to grant Main Admin Portal access, or use the Offices tab to appoint Office-scoped Admins.
+                      </p>
+                    </div>
                     <button
                       type="button"
-                      disabled={!selectedAdminCandidateUid || adminBusyId !== null}
-                      onClick={() => {
-                        const target = eligibleAdminCandidates.find(
-                          (w) => w.uid === selectedAdminCandidateUid
-                        );
-                        if (target) handleGrantAdmin(target);
-                      }}
-                      className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#166B1A] text-white text-xs font-semibold hover:bg-[#115515] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      onClick={handleSwitchAdminAccount}
+                      disabled={switchingAccount}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] text-xs font-medium text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      Grant Admin Access
+                      <RefreshCw className={`w-3.5 h-3.5 ${switchingAccount ? 'animate-spin' : ''}`} />
+                      Switch Admin Account
                     </button>
                   </div>
-                  <p className="text-[11px] text-slate-600">
-                    New users must sign in with Google and register their profile once in the app before they can be selected here.
-                  </p>
-                </div>
 
-                {adminFeedback && (
-                  <div
-                    className={`rounded-xl px-3.5 py-2.5 text-xs border ${
-                      adminFeedback.type === 'ok'
-                        ? 'bg-[#EFF7EF] border-[#BBD9BC] text-[#145318]'
-                        : 'bg-red-50 border-red-200 text-red-700'
-                    }`}
-                  >
-                    {adminFeedback.text}
-                  </div>
-                )}
-
-                {/* Active Administrators List */}
-                <div className="divide-y divide-[#E5ECE2] border border-[#D9E2D6] rounded-xl overflow-hidden">
-                  <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-white">
-                    <div>
-                      <div className="text-xs font-semibold text-slate-900">
-                        Primary Administrator
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500">
-                        {BOOTSTRAP_ADMIN_EMAIL}
-                      </div>
-                    </div>
-                    <span className="text-[11px] font-semibold text-[#166B1A]">
-                      Protected Primary Admin
-                    </span>
-                  </div>
-
-                  {secondaryAdmins.map((adm) => (
-                    <div
-                      key={adm.uid}
-                      className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-white"
-                    >
-                      <div>
-                        <div className="text-xs font-semibold text-slate-900">
-                          {adm.name}
-                          {adm.email.toLowerCase() === adminEmail.toLowerCase() && (
-                            <span className="ml-2 text-[11px] font-medium text-[#166B1A]">
-                              (You)
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] font-mono text-slate-500">
-                          {adm.email}
-                        </div>
-                      </div>
+                  {/* Choose another user account to promote */}
+                  <div className="bg-[#F5F9F2] border border-[#CBDAC7] rounded-xl p-4 space-y-2.5">
+                    <label className="block text-xs font-semibold text-[#145318]">
+                      Choose Another Main Admin User Account
+                    </label>
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <select
+                        value={selectedAdminCandidateUid}
+                        onChange={(e) => setSelectedAdminCandidateUid(e.target.value)}
+                        className="flex-1 min-h-[42px] rounded-xl border border-[#CBDAC7] px-3 py-2 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                      >
+                        <option value="">
+                          {eligibleAdminCandidates.length > 0
+                            ? 'Select a registered user account to grant Main Admin access...'
+                            : 'No other registered user accounts available yet'}
+                        </option>
+                        {eligibleAdminCandidates.map((w) => (
+                          <option key={w.uid} value={w.uid}>
+                            {w.fullName} — {w.email} ({w.employeeId} · {w.status})
+                          </option>
+                        ))}
+                      </select>
                       <button
                         type="button"
-                        disabled={adminBusyId === adm.uid}
-                        onClick={() => handleRevokeAdmin(adm.uid, adm.email, adm.name)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50"
+                        disabled={!selectedAdminCandidateUid || adminBusyId !== null}
+                        onClick={() => {
+                          const target = eligibleAdminCandidates.find(
+                            (w) => w.uid === selectedAdminCandidateUid
+                          );
+                          if (target) handleGrantAdmin(target);
+                        }}
+                        className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#166B1A] text-white text-xs font-semibold hover:bg-[#115515] disabled:opacity-50 whitespace-nowrap shrink-0"
                       >
-                        <ShieldOff className="w-3.5 h-3.5" />
-                        Remove Admin
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Grant Main Admin
                       </button>
                     </div>
-                  ))}
-                </div>
-              </section>
+                    <p className="text-[11px] text-slate-600">
+                      To restrict an admin to a single Office only, appoint them in the <button type="button" onClick={() => setSection('offices')} className="font-semibold text-[#166B1A] underline">Offices</button> tab.
+                    </p>
+                  </div>
+
+                  {adminFeedback && (
+                    <div
+                      className={`rounded-xl px-3.5 py-2.5 text-xs border ${
+                        adminFeedback.type === 'ok'
+                          ? 'bg-[#EFF7EF] border-[#BBD9BC] text-[#145318]'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
+                    >
+                      {adminFeedback.text}
+                    </div>
+                  )}
+
+                  {/* Active Administrators List */}
+                  <div className="divide-y divide-[#E5ECE2] border border-[#D9E2D6] rounded-xl overflow-hidden">
+                    <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-white">
+                      <div>
+                        <div className="text-xs font-semibold text-slate-900">
+                          Primary Main Administrator
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500">
+                          {BOOTSTRAP_ADMIN_EMAIL}
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold text-[#166B1A]">
+                        Protected Primary Main Admin
+                      </span>
+                    </div>
+
+                    {secondaryAdmins.map((adm) => (
+                      <div
+                        key={adm.uid}
+                        className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-white"
+                      >
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                            <span>{adm.name}</span>
+                            {adm.role === 'office_admin' && adm.assignedOffice ? (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#EFF8FC] border border-[#BAE0F0] text-[#075985]">
+                                Office Admin · {adm.assignedOffice}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#EFF7EF] border border-[#BBD9BC] text-[#145318]">
+                                Main Admin
+                              </span>
+                            )}
+                            {adm.email.toLowerCase() === adminEmail.toLowerCase() && (
+                              <span className="text-[11px] font-medium text-[#166B1A]">
+                                (You)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {adm.email}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={adminBusyId === adm.uid}
+                          onClick={() => handleRevokeAdmin(adm.uid, adm.email, adm.name)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50"
+                        >
+                          <ShieldOff className="w-3.5 h-3.5" />
+                          Remove Admin
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
 
               <section className="bg-white border border-[#D9E2D6] rounded-2xl overflow-hidden">
                 <div className="px-5 py-4 border-b border-[#D9E2D6] bg-[#F5F9F2] space-y-3">
@@ -1758,20 +1898,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         />
                       </div>
 
-                      <select
-                        value={filterOffice}
-                        onChange={(e) => setFilterOffice(e.target.value)}
-                        aria-label="Filter workers by Office"
-                        className="min-h-[38px] rounded-xl border border-[#CBDAC7] px-3 py-1.5 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
-                      >
-                        <option value="all">All Offices</option>
-                        <option value={UNASSIGNED_OFFICE}>{UNASSIGNED_OFFICE}</option>
-                        {selectableOffices.map((office) => (
-                          <option key={office} value={office}>
-                            {office}
-                          </option>
-                        ))}
-                      </select>
+                      {isMainAdmin ? (
+                        <select
+                          value={filterOffice}
+                          onChange={(e) => setFilterOffice(e.target.value)}
+                          aria-label="Filter workers by Office"
+                          className="min-h-[38px] rounded-xl border border-[#CBDAC7] px-3 py-1.5 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                        >
+                          <option value="all">All Offices</option>
+                          <option value={UNASSIGNED_OFFICE}>{UNASSIGNED_OFFICE}</option>
+                          {selectableOffices.map((office) => (
+                            <option key={office} value={office}>
+                              {office}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <span className="min-h-[38px] inline-flex items-center px-3 py-1.5 rounded-xl border border-[#BBD9BC] bg-[#EFF7EF] text-xs font-semibold text-[#145318]">
+                          {lockedOffice}
+                        </span>
+                      )}
                     </div>
 
                     {duplicateReasonsMap.size > 0 && workerStatusFilter !== 'duplicates' && (
@@ -1786,6 +1932,21 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {isMainAdmin && offices.length === 0 && (
+                    <div className="rounded-xl px-3.5 py-2.5 text-xs border border-[#E9CA79] bg-[#FEF9E7] text-[#784905] flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        No unique offices have been added yet. Create Offices in the Offices tab so they appear in the Assigned Office dropdown below.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSection('offices')}
+                        className="px-2.5 py-1 rounded-lg bg-[#0C3B1A] text-white text-[11px] font-semibold hover:bg-[#166B1A] shrink-0"
+                      >
+                        Add Office
+                      </button>
+                    </div>
+                  )}
 
                   {workerControlFeedback && (
                     <div
@@ -1870,35 +2031,41 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 </div>
                               </td>
                               <td className="py-3 px-4">
-                                <select
-                                  value={currentOffice}
-                                  onChange={(e) =>
-                                    handleQuickWorkerOffice(w, e.target.value)
-                                  }
-                                  aria-label={`Assigned Office for ${w.fullName}`}
-                                  className={`min-h-[30px] max-w-[240px] rounded-lg border px-2 py-1 text-[11px] font-semibold bg-white ${
-                                    hasAssignedOffice
-                                      ? 'border-[#CBDAC7] text-[#0F1F14]'
-                                      : 'border-[#E9CA79] bg-[#FEF9E7] text-[#784905]'
-                                  }`}
-                                >
-                                  {!hasAssignedOffice && (
-                                    <option value={UNASSIGNED_OFFICE}>
-                                      {UNASSIGNED_OFFICE}
-                                    </option>
-                                  )}
-                                  {!selectableOffices.includes(currentOffice) &&
-                                    hasAssignedOffice && (
-                                      <option value={currentOffice}>
-                                        {currentOffice}
+                                {isMainAdmin ? (
+                                  <select
+                                    value={currentOffice}
+                                    onChange={(e) =>
+                                      handleQuickWorkerOffice(w, e.target.value)
+                                    }
+                                    aria-label={`Assigned Office for ${w.fullName}`}
+                                    className={`min-h-[30px] max-w-[240px] rounded-lg border px-2 py-1 text-[11px] font-semibold bg-white ${
+                                      hasAssignedOffice
+                                        ? 'border-[#CBDAC7] text-[#0F1F14]'
+                                        : 'border-[#E9CA79] bg-[#FEF9E7] text-[#784905]'
+                                    }`}
+                                  >
+                                    {!hasAssignedOffice && (
+                                      <option value={UNASSIGNED_OFFICE}>
+                                        {UNASSIGNED_OFFICE}
                                       </option>
                                     )}
-                                  {selectableOffices.map((office) => (
-                                    <option key={office} value={office}>
-                                      {office}
-                                    </option>
-                                  ))}
-                                </select>
+                                    {!selectableOffices.includes(currentOffice) &&
+                                      hasAssignedOffice && (
+                                        <option value={currentOffice}>
+                                          {currentOffice}
+                                        </option>
+                                      )}
+                                    {selectableOffices.map((office) => (
+                                      <option key={office} value={office}>
+                                        {office}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <div className="text-[11px] font-semibold text-[#145318]">
+                                    {currentOffice}
+                                  </div>
+                                )}
                                 <div className="text-[11px] text-slate-500 mt-1">
                                   {w.assignedZone}
                                 </div>
@@ -1959,69 +2126,62 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                       Suspend
                                     </button>
                                   )}
-                                  {!hasAdmin ? (
-                                    <button
-                                      type="button"
-                                      disabled={adminBusyId === w.uid}
-                                      onClick={() => handleGrantAdmin(w)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BAE0F0] bg-[#EFF8FC] text-[#075985] font-semibold hover:bg-[#DFF1FA] disabled:opacity-50"
-                                    >
-                                      <ShieldCheck className="w-3.5 h-3.5" />
-                                      Make Admin
-                                    </button>
-                                  ) : !isBootstrap ? (
-                                    <button
-                                      type="button"
-                                      disabled={adminBusyId === w.uid}
-                                      onClick={() =>
-                                        handleRevokeAdmin(w.uid, w.email, w.fullName)
-                                      }
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDAC7] text-slate-700 hover:bg-[#F5F9F2] disabled:opacity-50"
-                                    >
-                                      <ShieldOff className="w-3.5 h-3.5" />
-                                      Revoke Admin
-                                    </button>
-                                  ) : null}
+                                  {isMainAdmin &&
+                                    (!hasAdmin ? (
+                                      <button
+                                        type="button"
+                                        disabled={adminBusyId === w.uid}
+                                        onClick={() => handleGrantAdmin(w)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#BAE0F0] bg-[#EFF8FC] text-[#075985] font-semibold hover:bg-[#DFF1FA] disabled:opacity-50"
+                                      >
+                                        <ShieldCheck className="w-3.5 h-3.5" />
+                                        Make Admin
+                                      </button>
+                                    ) : !isBootstrap ? (
+                                      <button
+                                        type="button"
+                                        disabled={adminBusyId === w.uid}
+                                        onClick={() =>
+                                          handleRevokeAdmin(w.uid, w.email, w.fullName)
+                                        }
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDAC7] text-slate-700 hover:bg-[#F5F9F2] disabled:opacity-50"
+                                      >
+                                        <ShieldOff className="w-3.5 h-3.5" />
+                                        Revoke Admin
+                                      </button>
+                                    ) : null)}
                                   <button
                                     type="button"
                                     onClick={() => {
                                       setEditWorkerError('');
                                       const resolved = resolveWorkerOffice(w.department);
-                                      if (
-                                        resolved === UNASSIGNED_OFFICE ||
-                                        OCA_OFFICES.includes(resolved)
-                                      ) {
-                                        setEditCustomOffice('');
-                                        setEditingWorker({ ...w, department: resolved });
-                                      } else {
-                                        setEditCustomOffice(resolved);
-                                        setEditingWorker({ ...w, department: '__custom__' });
-                                      }
+                                      setEditingWorker({ ...w, department: resolved });
                                     }}
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100"
                                   >
                                     <Edit3 className="w-3.5 h-3.5" />
                                     Edit
                                   </button>
-                                  {!isBootstrap ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setDeleteCascadeRecords(false);
-                                        setDeleteWorkerError('');
-                                        setDeletingWorker(w);
-                                      }}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 font-semibold hover:bg-red-100"
-                                      title="Delete registrant or duplicate"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      Delete
-                                    </button>
-                                  ) : (
-                                    <span className="text-[11px] font-medium text-slate-400 px-1.5">
-                                      Primary
-                                    </span>
-                                  )}
+                                  {isMainAdmin &&
+                                    (!isBootstrap ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setDeleteCascadeRecords(false);
+                                          setDeleteWorkerError('');
+                                          setDeletingWorker(w);
+                                        }}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 font-semibold hover:bg-red-100"
+                                        title="Delete registrant or duplicate"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        Delete
+                                      </button>
+                                    ) : (
+                                      <span className="text-[11px] font-medium text-slate-400 px-1.5">
+                                        Primary
+                                      </span>
+                                    ))}
                                 </div>
                               </td>
                             </tr>
@@ -2033,6 +2193,20 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 )}
               </section>
             </div>
+          )}
+
+          {/* SECTION 3B: OFFICES & DESIGNATED ADMINS (MAIN ADMIN ONLY) */}
+          {isMainAdmin && section === 'offices' && (
+            <OfficesManagementPanel
+              offices={offices}
+              workers={workers}
+              adminUsers={adminUsers}
+              officeStats={officeStatsMap}
+              onInspectOfficeData={(officeName) => {
+                setFilterOffice(officeName);
+                setSection('reports');
+              }}
+            />
           )}
 
           {/* SECTION 4: FIELD WORK PLAN (CALENDAR OF ACTIVITIES) */}
@@ -2284,33 +2458,42 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
             <div className="space-y-2">
               <label className="block text-xs font-semibold text-slate-800">
-                Assign Office / Division / Program
+                Assign Office (from Offices Tab)
               </label>
-              <select
-                required
-                value={approveOffice}
-                onChange={(e) => setApproveOffice(e.target.value)}
-                className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-              >
-                <option value="">Select Office to assign...</option>
-                {OCA_OFFICES.map((office) => (
-                  <option key={office} value={office}>
-                    {office}
-                  </option>
-                ))}
-                <option value="__custom__">Other (Enter custom Office name)...</option>
-              </select>
-
-              {approveOffice === '__custom__' && (
-                <input
-                  type="text"
+              {lockedOffice ? (
+                <div className="w-full min-h-[42px] rounded-xl border border-[#BBD9BC] bg-[#EFF7EF] px-3 py-2 text-xs font-semibold text-[#145318] flex items-center">
+                  {lockedOffice}
+                </div>
+              ) : selectableOffices.length === 0 ? (
+                <div className="p-3 rounded-xl border border-[#E9CA79] bg-[#FEF9E7] text-xs text-[#784905] space-y-2">
+                  <div>
+                    No unique offices have been created yet. Add an Office in the Offices tab first before assigning workers.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApprovingWorker(null);
+                      setSection('offices');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A]"
+                  >
+                    Go to Offices Tab
+                  </button>
+                </div>
+              ) : (
+                <select
                   required
-                  maxLength={80}
-                  value={approveCustomOffice}
-                  onChange={(e) => setApproveCustomOffice(e.target.value)}
-                  placeholder="Enter custom office or section name..."
-                  className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                />
+                  value={approveOffice}
+                  onChange={(e) => setApproveOffice(e.target.value)}
+                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                >
+                  <option value="">Select created Office to assign...</option>
+                  {selectableOffices.map((office) => (
+                    <option key={office} value={office}>
+                      {office}
+                    </option>
+                  ))}
+                </select>
               )}
             </div>
 
@@ -2445,36 +2628,36 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
             <div className="space-y-2">
               <label className="block text-xs font-medium text-slate-700">
-                Assigned Office / Section
+                Assigned Office (from Offices Tab)
               </label>
-              <select
-                value={editingWorker.department}
-                onChange={(e) =>
-                  setEditingWorker({
-                    ...editingWorker,
-                    department: e.target.value,
-                  })
-                }
-                className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 bg-white"
-              >
-                <option value={UNASSIGNED_OFFICE}>{UNASSIGNED_OFFICE}</option>
-                {OCA_OFFICES.map((office) => (
-                  <option key={office} value={office}>
-                    {office}
-                  </option>
-                ))}
-                <option value="__custom__">Other (Enter custom Office name)...</option>
-              </select>
-              {editingWorker.department === '__custom__' && (
-                <input
-                  type="text"
-                  required
-                  maxLength={80}
-                  value={editCustomOffice}
-                  onChange={(e) => setEditCustomOffice(e.target.value)}
-                  placeholder="Enter custom office or section name..."
-                  className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900"
-                />
+              {lockedOffice ? (
+                <div className="w-full min-h-[40px] rounded-xl border border-[#BBD9BC] bg-[#EFF7EF] px-3 py-2 text-xs font-semibold text-[#145318] flex items-center">
+                  {lockedOffice}
+                </div>
+              ) : (
+                <select
+                  value={editingWorker.department}
+                  onChange={(e) =>
+                    setEditingWorker({
+                      ...editingWorker,
+                      department: e.target.value,
+                    })
+                  }
+                  className="w-full min-h-[40px] rounded-xl border border-slate-300 px-3 text-xs text-slate-900 bg-white"
+                >
+                  <option value={UNASSIGNED_OFFICE}>{UNASSIGNED_OFFICE}</option>
+                  {isAssignedOffice(editingWorker.department) &&
+                    !selectableOffices.includes(editingWorker.department) && (
+                      <option value={editingWorker.department}>
+                        {editingWorker.department}
+                      </option>
+                    )}
+                  {selectableOffices.map((office) => (
+                    <option key={office} value={office}>
+                      {office}
+                    </option>
+                  ))}
+                </select>
               )}
             </div>
 
@@ -2517,7 +2700,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 type="button"
                 onClick={() => {
                   setEditWorkerError('');
-                  setEditCustomOffice('');
                   setEditingWorker(null);
                 }}
                 className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 text-xs font-medium text-slate-700"
