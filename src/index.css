@@ -1,0 +1,94 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+    --font-sans: "Public Sans", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f7f9f4;
+    color: #0f1f14;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono, code, pre {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.font-landing-display {
+  font-family: "Bricolage Grotesque", "Figtree", system-ui, sans-serif;
+}
+
+.font-landing-sans {
+  font-family: "Figtree", system-ui, sans-serif;
+}
+
+@keyframes ocag-rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.animate-ocag-rise {
+  animation: ocag-rise 0.8s ease both;
+}
+
+.animate-ocag-rise-delayed {
+  animation: ocag-rise 1s 0.3s ease both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ocag-rise,
+  .animate-ocag-rise-delayed {
+    animation: none;
+  }
+}
+
+@media print {
+  @page {
+    size: portrait;
+    margin: 12mm;
+  }
+
+  @page landscape-plan {
+    size: landscape;
+    margin: 10mm;
+  }
+
+  .print-landscape {
+    page: landscape-plan;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+}

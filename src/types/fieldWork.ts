@@ -1,0 +1,122 @@
+export type WorkerStatus = 'pending' | 'approved' | 'suspended';
+export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
+export type GpsSource = 'gps' | 'approximate';
+
+export interface AdminUser {
+  uid: string;
+  email: string;
+  name: string;
+  createdAt?: unknown;
+}
+
+export interface WorkerProfile {
+  uid: string;
+  email: string;
+  fullName: string;
+  employeeId: string;
+  designation: string;
+  department: string;
+  contactNumber: string;
+  assignedZone: string;
+  status: WorkerStatus;
+  profilePhotoData?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface FieldActivity {
+  id: string;
+  workerId: string;
+  workerName: string;
+  employeeId: string;
+  department?: string;
+  barangay: string;
+  activityType: string;
+  description: string;
+  activityDate: string; // YYYY-MM-DD
+  timeLogged: string; // HH:mm (24h)
+  latitude: number;
+  longitude: number;
+  gpsAccuracy: number;
+  gpsSource: GpsSource;
+  photoId: string;
+  hasPhoto: boolean;
+  verificationStatus: VerificationStatus;
+  adminNotes: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ActivityPhoto {
+  id: string;
+  activityId: string;
+  workerId: string;
+  barangay: string;
+  latitude: number;
+  longitude: number;
+  capturedAtIso: string;
+  imageData: string;
+  createdAt?: unknown;
+}
+
+export interface QueuedFieldActivity {
+  id: string;
+  workerId: string;
+  workerName: string;
+  employeeId: string;
+  department?: string;
+  barangay: string;
+  activityType: string;
+  description: string;
+  activityDate: string;
+  timeLogged: string;
+  latitude: number;
+  longitude: number;
+  gpsAccuracy: number;
+  gpsSource: GpsSource;
+  photoId: string;
+  capturedAtIso: string;
+  imageData: string;
+  queuedAtIso: string;
+  lastError?: string;
+}
+
+export interface FieldWorkDayEntry {
+  barangay: string;
+  activityType: string;
+  description: string;
+  timeLogged: string;
+  verificationStatus: VerificationStatus;
+  adminNotes: string;
+}
+
+export interface DtrDayRow {
+  day: number;
+  dateStr: string;
+  weekday: string;
+  barangays: string[];
+  activityCount: number;
+  activityDescriptions: string;
+  remarks: string;
+  entries: FieldWorkDayEntry[];
+}
+
+export interface FieldWorkPlan {
+  id: string;
+  workerId: string;
+  workerName: string;
+  employeeId: string;
+  department?: string;
+  planDate: string; // YYYY-MM-DD
+  planTime: string; // HH:mm (Time In)
+  planTimeOut?: string; // HH:mm (Time Out)
+  activity: string;
+  location: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PendingFieldWorkPlan extends FieldWorkPlan {
+  queuedAtIso: string;
+  lastError?: string;
+}

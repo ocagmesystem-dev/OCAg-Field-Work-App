@@ -1,0 +1,11 @@
+{
+  "name": "Maasin FieldTrack",
+  "description": "Field worker attendance, GPS-embedded photo reporting, and Admin DTR portal for all 70 barangays of Maasin City, Southern Leyte.",
+  "requestFramePermissions": [
+    "camera",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

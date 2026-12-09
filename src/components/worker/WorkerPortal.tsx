@@ -1,0 +1,1406 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  collection,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  where,
+} from 'firebase/firestore';
+import {
+  Calendar as CalendarIcon,
+  CalendarPlus,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardList,
+  CloudOff,
+  CloudUpload,
+  FileText,
+  LogOut,
+  MapPin,
+  Plus,
+  RefreshCw,
+  Shield,
+  UserCircle2,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { safeJpegDataUrl } from '../../lib/cameraGps';
+import { formatMonthTitle, formatYearMonth, getDaysInMonth } from '../../lib/dtrUtils';
+import {
+  auth,
+  createFieldWorkPlan,
+  db,
+  deleteFieldWorkPlan,
+  enqueuePendingPlan,
+  getPendingPlans,
+  loadCachedWorkerActivities,
+  loadCachedWorkerPlans,
+  removePendingPlan,
+  saveCachedWorkerActivities,
+  saveCachedWorkerPlans,
+  signOutUser,
+  updateFieldWorkPlan,
+  updatePendingPlan,
+  updatePendingPlanError,
+  uploadFieldActivityWithPhoto,
+} from '../../lib/firebase';
+import {
+  enqueueOfflineActivity,
+  getQueuedActivities,
+  removeQueuedActivity,
+  updateQueuedActivityError,
+} from '../../lib/offlineQueue';
+import {
+  FieldActivity,
+  FieldWorkPlan,
+  PendingFieldWorkPlan,
+  QueuedFieldActivity,
+  WorkerProfile,
+} from '../../types/fieldWork';
+import { DtrFormView } from '../shared/DtrFormView';
+import {
+  DisplayFieldWorkPlan,
+  FieldWorkPlanCalendar,
+  PlanCalendarViewMode,
+} from '../shared/FieldWorkPlanCalendar';
+import {
+  FlaggedActivityBanner,
+  FlaggedNotificationsBell,
+} from '../shared/FlaggedNotificationsBell';
+import { PhotoInspectorModal } from '../shared/PhotoInspectorModal';
+import { PWAInstallButton } from '../shared/PWAInstallButton';
+import { FieldWorkFormModal } from './FieldWorkFormModal';
+import { FieldWorkPlanFormModal } from './FieldWorkPlanFormModal';
+import { WorkerRegistrationCard } from './WorkerRegistrationCard';
+
+type WorkerTab = 'field-work' | 'activities' | 'plan';
+
+interface WorkerPortalProps {
+  uid: string;
+  email: string;
+  displayName: string;
+  isAdminUser: boolean;
+  workerProfile: WorkerProfile | null;
+  onProfileChange: (profile: WorkerProfile) => void;
+  onOpenAdminPortal: () => void;
+  onSignOut?: () => Promise<void>;
+}
+
+const UPLOAD_TIMEOUT_MS = 7000;
+
+async function uploadWithTimeout(item: QueuedFieldActivity): Promise<void> {
+  await Promise.race([
+    uploadFieldActivityWithPhoto(item),
+    new Promise<never>((_, reject) =>
+      setTimeout(
+        () => reject(new Error('Network timeout — queued locally for auto-upload')),
+        UPLOAD_TIMEOUT_MS
+      )
+    ),
+  ]);
+}
+
+export const WorkerPortal: React.FC<WorkerPortalProps> = ({
+  uid,
+  email,
+  displayName,
+  isAdminUser,
+  workerProfile,
+  onProfileChange,
+  onOpenAdminPortal,
+  onSignOut,
+}) => {
+  const [activeTab, setActiveTab] = useState<WorkerTab>('field-work');
+  const [showProfileEditor, setShowProfileEditor] = useState(false);
+  const [showFieldWorkModal, setShowFieldWorkModal] = useState(false);
+  const [showPlanModal, setShowPlanModal] = useState(false);
+  const [planDefaultDate, setPlanDefaultDate] = useState<string | undefined>(undefined);
+  const [planViewMode, setPlanViewMode] = useState<PlanCalendarViewMode>('calendar');
+  const [planFocusDate, setPlanFocusDate] = useState<string | undefined>(undefined);
+
+  // Connectivity & Auto-Upload Sync Queue
+  const [browserOnline, setBrowserOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [simulateOffline, setSimulateOffline] = useState(false);
+  const isEffectivelyOnline = browserOnline && !simulateOffline;
+
+  const [queuedItems, setQueuedItems] = useState<QueuedFieldActivity[]>([]);
+  const [pendingPlans, setPendingPlans] = useState<PendingFieldWorkPlan[]>(() =>
+    uid ? getPendingPlans(uid) : []
+  );
+  const [syncing, setSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState('');
+
+  // Cloud Activities & Field Work Plans (initialized from localStorage offline cache)
+  const [cloudActivities, setCloudActivities] = useState<FieldActivity[]>(() =>
+    uid ? loadCachedWorkerActivities(uid) : []
+  );
+  const [cloudPlans, setCloudPlans] = useState<FieldWorkPlan[]>(() =>
+    uid ? loadCachedWorkerPlans(uid) : []
+  );
+  const [loadingActivities, setLoadingActivities] = useState(
+    () => (uid ? loadCachedWorkerActivities(uid).length === 0 : true)
+  );
+  const [activitySearch, setActivitySearch] = useState('');
+
+  // Inspector & Calendar state
+  const [inspectedActivity, setInspectedActivity] = useState<{
+    activity: FieldActivity;
+    offlineImageData?: string;
+  } | null>(null);
+  const [unreadFlaggedCount, setUnreadFlaggedCount] = useState(0);
+
+  const today = useMemo(() => new Date(), []);
+  const [calYear, setCalYear] = useState(today.getFullYear());
+  const [calMonth, setCalMonth] = useState(today.getMonth());
+  const [selectedDateStr, setSelectedDateStr] = useState(
+    `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(today.getDate()).padStart(2, '0')}`
+  );
+  const [activitiesSubView, setActivitiesSubView] = useState<
+    'list' | 'calendar' | 'dtr'
+  >('list');
+
+  const refreshQueue = useCallback(async () => {
+    const items = await getQueuedActivities(uid);
+    setQueuedItems(items);
+    return items;
+  }, [uid]);
+
+  useEffect(() => {
+    refreshQueue();
+  }, [refreshQueue]);
+
+  useEffect(() => {
+    const syncNetworkState = () => {
+      setBrowserOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
+    };
+    window.addEventListener('online', syncNetworkState);
+    window.addEventListener('offline', syncNetworkState);
+    window.addEventListener('focus', syncNetworkState);
+    document.addEventListener('visibilitychange', syncNetworkState);
+    return () => {
+      window.removeEventListener('online', syncNetworkState);
+      window.removeEventListener('offline', syncNetworkState);
+      window.removeEventListener('focus', syncNetworkState);
+      document.removeEventListener('visibilitychange', syncNetworkState);
+    };
+  }, []);
+
+  // Subscribe to worker's synced field activities in Firestore
+  useEffect(() => {
+    if (!uid || !workerProfile) {
+      setLoadingActivities(false);
+      return;
+    }
+    const cached = loadCachedWorkerActivities(uid);
+    if (cached.length > 0) {
+      setCloudActivities(cached);
+      setLoadingActivities(false);
+    } else {
+      setLoadingActivities(true);
+    }
+
+    const q = query(
+      collection(db, 'field_activities'),
+      where('workerId', '==', uid),
+      orderBy('activityDate', 'desc'),
+      limit(150)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as FieldActivity);
+        list.sort((a, b) =>
+          `${b.activityDate} ${b.timeLogged}`.localeCompare(
+            `${a.activityDate} ${a.timeLogged}`
+          )
+        );
+        setCloudActivities(list);
+        saveCachedWorkerActivities(uid, list);
+        setLoadingActivities(false);
+      },
+      (err) => {
+        setLoadingActivities(false);
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          msg.includes('offline') ||
+          msg.includes('unavailable') ||
+          msg.includes('permission-denied')
+        ) {
+          return;
+        }
+        console.error('Field activities listener error:', err);
+      }
+    );
+    return unsub;
+  }, [uid, workerProfile]);
+
+  // Subscribe to worker's Field Work Plans in Firestore
+  useEffect(() => {
+    if (!uid || !workerProfile) {
+      return;
+    }
+    const cached = loadCachedWorkerPlans(uid);
+    if (cached.length > 0) {
+      setCloudPlans(cached);
+    }
+    setPendingPlans(getPendingPlans(uid));
+
+    const plansQuery = query(
+      collection(db, 'field_work_plans'),
+      where('workerId', '==', uid),
+      limit(200)
+    );
+    const unsubPlans = onSnapshot(
+      plansQuery,
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as FieldWorkPlan);
+        list.sort((a, b) =>
+          `${a.planDate} ${a.planTime}`.localeCompare(`${b.planDate} ${b.planTime}`)
+        );
+        setCloudPlans(list);
+        saveCachedWorkerPlans(uid, list);
+      },
+      (err) => {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          msg.includes('offline') ||
+          msg.includes('unavailable') ||
+          msg.includes('permission-denied')
+        ) {
+          return;
+        }
+        console.error('Field work plans listener error:', err);
+      }
+    );
+    return unsubPlans;
+  }, [uid, workerProfile]);
+
+  // Automatic Upload Engine when internet is connected
+  const syncPendingQueue = useCallback(async () => {
+    const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
+    if (!isEffectivelyOnline || !liveOnline || syncing) return;
+    if (!auth.currentUser) return;
+    if (!workerProfile || (workerProfile.status !== 'approved' && !isAdminUser)) {
+      return;
+    }
+    const items = await getQueuedActivities(uid);
+    const queuedPlansList = getPendingPlans(uid);
+    if (items.length === 0 && queuedPlansList.length === 0) return;
+
+    setSyncing(true);
+    setSyncMessage('');
+    let uploadedCount = 0;
+    let uploadedPlansCount = 0;
+
+    for (const item of items) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        break;
+      }
+      try {
+        await uploadWithTimeout({
+          ...item,
+          workerName: workerProfile.fullName,
+          employeeId: workerProfile.employeeId,
+          department: workerProfile.department,
+        });
+        await removeQueuedActivity(item.id);
+        uploadedCount++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Upload failed';
+        await updateQueuedActivityError(item.id, msg);
+        if (
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('offline') ||
+          msg.toLowerCase().includes('unavailable')
+        ) {
+          break;
+        }
+      }
+    }
+
+    for (const plan of queuedPlansList) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        break;
+      }
+      try {
+        await Promise.race([
+          createFieldWorkPlan({
+            ...plan,
+            workerName: workerProfile.fullName,
+            employeeId: workerProfile.employeeId,
+            department: workerProfile.department,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Network timeout')), UPLOAD_TIMEOUT_MS)
+          ),
+        ]);
+        removePendingPlan(uid, plan.id);
+        uploadedPlansCount++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Plan sync failed';
+        updatePendingPlanError(uid, plan.id, msg);
+        if (
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('offline') ||
+          msg.toLowerCase().includes('unavailable')
+        ) {
+          break;
+        }
+      }
+    }
+
+    await refreshQueue();
+    setPendingPlans(getPendingPlans(uid));
+    setSyncing(false);
+    if (uploadedCount > 0 || uploadedPlansCount > 0) {
+      const parts: string[] = [];
+      if (uploadedCount > 0) {
+        parts.push(
+          `${uploadedCount} field ${uploadedCount === 1 ? 'activity' : 'activities'}`
+        );
+      }
+      if (uploadedPlansCount > 0) {
+        parts.push(
+          `${uploadedPlansCount} field work ${uploadedPlansCount === 1 ? 'plan' : 'plans'}`
+        );
+      }
+      setSyncMessage(`Automatically uploaded ${parts.join(' and ')} to cloud.`);
+    }
+  }, [isEffectivelyOnline, syncing, workerProfile, isAdminUser, uid, refreshQueue]);
+
+  useEffect(() => {
+    if (isEffectivelyOnline && (queuedItems.length > 0 || pendingPlans.length > 0)) {
+      syncPendingQueue();
+    }
+  }, [isEffectivelyOnline, queuedItems.length, pendingPlans.length, syncPendingQueue]);
+
+  // Periodic background retry in case mobile OS resumes Wi-Fi/Cellular without firing window 'online'
+  useEffect(() => {
+    if (!isEffectivelyOnline || (queuedItems.length === 0 && pendingPlans.length === 0)) return;
+    const timer = window.setInterval(() => {
+      syncPendingQueue();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [isEffectivelyOnline, queuedItems.length, pendingPlans.length, syncPendingQueue]);
+
+  const handleSubmitFieldWork = async (item: QueuedFieldActivity) => {
+    const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
+    const canUploadNow =
+      isEffectivelyOnline &&
+      liveOnline &&
+      Boolean(auth.currentUser) &&
+      (workerProfile?.status === 'approved' || isAdminUser);
+
+    if (canUploadNow) {
+      try {
+        await uploadWithTimeout(item);
+        setSyncMessage('Field work activity and GPS photo uploaded to cloud.');
+        setActiveTab('activities');
+        return;
+      } catch {
+        // Fall back immediately to offline queue if upload fails or times out
+      }
+    }
+
+    await enqueueOfflineActivity(item);
+    await refreshQueue();
+    setSyncMessage(
+      'Saved to offline queue. It will automatically upload when connected to the internet.'
+    );
+    setActiveTab('activities');
+  };
+
+  const savePlanRecord = async (plan: PendingFieldWorkPlan) => {
+    const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
+    const canUploadNow =
+      isEffectivelyOnline &&
+      liveOnline &&
+      Boolean(auth.currentUser) &&
+      (workerProfile?.status === 'approved' || isAdminUser);
+
+    if (canUploadNow) {
+      try {
+        await Promise.race([
+          createFieldWorkPlan(plan),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Network timeout')), UPLOAD_TIMEOUT_MS)
+          ),
+        ]);
+        setCloudPlans((prev) => {
+          if (prev.some((p) => p.id === plan.id)) return prev;
+          const next = [...prev, plan].sort((a, b) =>
+            `${a.planDate} ${a.planTime}`.localeCompare(`${b.planDate} ${b.planTime}`)
+          );
+          saveCachedWorkerPlans(uid, next);
+          return next;
+        });
+        return true;
+      } catch {
+        // Fall back immediately to offline queue
+      }
+    }
+
+    enqueuePendingPlan(plan);
+    setPendingPlans(getPendingPlans(uid));
+    return false;
+  };
+
+  const handleSubmitPlan = async (plan: PendingFieldWorkPlan) => {
+    const syncedNow = await savePlanRecord(plan);
+    setPlanFocusDate(plan.planDate);
+    setPlanViewMode('weekly-pdf');
+    setSyncMessage(
+      syncedNow
+        ? 'Field Work Plan saved. Weekly Field Work Plan PDF form is ready to download or print.'
+        : 'Field Work Plan saved offline and will automatically sync when connected. Weekly Field Work Plan PDF form is ready to download or print.'
+    );
+    setActiveTab('plan');
+  };
+
+  const handleUpdatePlan = async (
+    plan: DisplayFieldWorkPlan,
+    updates: {
+      planDate: string;
+      planTime: string;
+      planTimeOut?: string;
+      activity: string;
+      location: string;
+    }
+  ) => {
+    if (plan.isQueuedOffline) {
+      updatePendingPlan(uid, plan.id, updates);
+      setPendingPlans(getPendingPlans(uid));
+      return;
+    }
+
+    // Optimistically reflect update locally, then persist to Firestore (offline cache handles reconnection sync)
+    setCloudPlans((prev) =>
+      prev.map((p) => (p.id === plan.id ? { ...p, ...updates } : p))
+    );
+
+    const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
+    if (isEffectivelyOnline && liveOnline && auth.currentUser) {
+      try {
+        await Promise.race([
+          updateFieldWorkPlan(plan.id, updates),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Network timeout')), UPLOAD_TIMEOUT_MS)
+          ),
+        ]);
+      } catch {
+        // Firestore persistentLocalCache queues the doc update for reconnect sync
+      }
+    } else {
+      void updateFieldWorkPlan(plan.id, updates).catch(() => {});
+    }
+  };
+
+  const handleDeletePlan = async (plan: DisplayFieldWorkPlan) => {
+    if (plan.isQueuedOffline) {
+      removePendingPlan(uid, plan.id);
+      setPendingPlans(getPendingPlans(uid));
+      return;
+    }
+    await deleteFieldWorkPlan(plan.id);
+  };
+
+  const combinedPlans = useMemo<DisplayFieldWorkPlan[]>(() => {
+    const cloudIds = new Set(cloudPlans.map((p) => p.id));
+    const offlineOnly = pendingPlans
+      .filter((p) => !cloudIds.has(p.id))
+      .map((p) => ({
+        ...p,
+        isQueuedOffline: true,
+      }));
+    return [...offlineOnly, ...cloudPlans].sort((a, b) =>
+      `${a.planDate} ${a.planTime}`.localeCompare(`${b.planDate} ${b.planTime}`)
+    );
+  }, [cloudPlans, pendingPlans]);
+
+  // Combine synced cloud activities with queued offline items for dashboard metrics & calendar
+  const combinedActivities = useMemo<
+    Array<FieldActivity & { offlineImageData?: string; isQueuedOffline?: boolean }>
+  >(() => {
+    const cloudIds = new Set(cloudActivities.map((a) => a.id));
+    const pendingAsActivities = queuedItems
+      .filter((q) => !cloudIds.has(q.id))
+      .map((q) => ({
+        ...q,
+        hasPhoto: true,
+        verificationStatus: 'submitted' as const,
+        adminNotes: '',
+        offlineImageData: q.imageData,
+        isQueuedOffline: true,
+      }));
+    return [...pendingAsActivities, ...cloudActivities];
+  }, [cloudActivities, queuedItems]);
+
+  // Filtered activities
+  const filteredCloudActivities = useMemo(() => {
+    const q = activitySearch.trim().toLowerCase();
+    if (!q) return cloudActivities;
+    return cloudActivities.filter(
+      (a) =>
+        a.barangay.toLowerCase().includes(q) ||
+        a.activityType.toLowerCase().includes(q) ||
+        a.description.toLowerCase().includes(q) ||
+        a.activityDate.includes(q)
+    );
+  }, [cloudActivities, activitySearch]);
+
+  // Stats
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(today.getDate()).padStart(2, '0')}`;
+  const currentYm = formatYearMonth(calYear, calMonth);
+  const monthActivities = useMemo(
+    () => combinedActivities.filter((a) => a.activityDate.startsWith(currentYm)),
+    [combinedActivities, currentYm]
+  );
+  const todayCount = useMemo(
+    () => combinedActivities.filter((a) => a.activityDate === todayStr).length,
+    [combinedActivities, todayStr]
+  );
+  const coveredBarangays = useMemo(
+    () => new Set(monthActivities.map((a) => a.barangay)),
+    [monthActivities]
+  );
+
+  // Calendar grid computation
+  const calendarDays = useMemo(() => {
+    const daysCount = getDaysInMonth(calYear, calMonth);
+    const firstWeekday = new Date(calYear, calMonth, 1).getDay();
+    const cells: (number | null)[] = [];
+    for (let i = 0; i < firstWeekday; i++) cells.push(null);
+    for (let d = 1; d <= daysCount; d++) cells.push(d);
+    return cells;
+  }, [calYear, calMonth]);
+
+  const activitiesByDate = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<FieldActivity & { offlineImageData?: string; isQueuedOffline?: boolean }>
+    >();
+    for (const act of combinedActivities) {
+      const list = map.get(act.activityDate) || [];
+      list.push(act);
+      map.set(act.activityDate, list);
+    }
+    return map;
+  }, [combinedActivities]);
+
+  const selectedDayActivities = activitiesByDate.get(selectedDateStr) || [];
+
+  const shiftMonth = (delta: number) => {
+    const next = new Date(calYear, calMonth + delta, 1);
+    setCalYear(next.getFullYear());
+    setCalMonth(next.getMonth());
+    setSelectedDateStr(
+      `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-01`
+    );
+  };
+
+  const handleSignOutClick = () => {
+    if (onSignOut) {
+      void onSignOut();
+    } else {
+      void signOutUser();
+    }
+  };
+
+  // If worker has not registered yet, present registration UI directly
+  if (!workerProfile || showProfileEditor) {
+    return (
+      <div className="min-h-screen bg-[#F7F9F4]">
+        <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-[#D9E2D6] px-4 sm:px-6 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src="/logo.png"
+              alt="Office of the City Agriculturist Logo"
+              className="w-8 h-8 rounded-full object-cover shrink-0 ring-1 ring-[#F0B418]"
+            />
+            <span className="font-display text-sm sm:text-base font-bold tracking-tight text-[#0F1F14] truncate">
+              Office of the City Agriculturist Fieldwork APP
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
+            {isAdminUser && (
+              <button
+                type="button"
+                onClick={onOpenAdminPortal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#CBDAC7] bg-[#EFF7EF] text-xs font-semibold text-[#145318] hover:bg-[#DFEFDF] whitespace-nowrap shrink-0"
+              >
+                <Shield className="w-3.5 h-3.5 text-[#166B1A]" />
+                Admin Portal
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSignOutClick}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-[#EFF4EC] whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          </div>
+        </header>
+
+        <main className="max-w-4xl mx-auto p-4 sm:p-8">
+          <WorkerRegistrationCard
+            uid={uid}
+            email={email}
+            displayName={displayName}
+            isAdminUser={isAdminUser}
+            existingProfile={workerProfile}
+            onSaved={(saved) => {
+              onProfileChange(saved);
+              setShowProfileEditor(false);
+            }}
+            onClose={
+              workerProfile ? () => setShowProfileEditor(false) : undefined
+            }
+          />
+        </main>
+      </div>
+    );
+  }
+
+  const canLogFieldWork =
+    workerProfile.status === 'approved' || isAdminUser;
+
+  return (
+    <div className="min-h-screen bg-[#F7F9F4] pb-24">
+      {/* Compact 56px Sticky Top Bar */}
+      <header className="no-print sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-[#D9E2D6] px-4 sm:px-6 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <img
+            src="/logo.png"
+            alt="Office of the City Agriculturist Logo"
+            className="w-8 h-8 rounded-full object-cover shrink-0 ring-1 ring-[#F0B418]"
+          />
+          <span className="font-display text-sm sm:text-base font-bold tracking-tight text-[#0F1F14] truncate">
+            Office of the City Agriculturist Fieldwork APP
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton compact />
+          <FlaggedNotificationsBell
+            activities={cloudActivities}
+            scopeKey={`worker_${uid}`}
+            onInspectActivity={(act) => setInspectedActivity({ activity: act })}
+            onUnreadCountChange={setUnreadFlaggedCount}
+          />
+          <button
+            type="button"
+            onClick={() => setSimulateOffline((v) => !v)}
+            title="Toggle offline queue test mode"
+            className={`min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              isEffectivelyOnline
+                ? 'border-[#BBD9BC] bg-[#EFF7EF] text-[#145318]'
+                : 'border-[#E9CA79] bg-[#FEF9E7] text-[#784905]'
+            }`}
+          >
+            {isEffectivelyOnline ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden sm:inline">
+              {isEffectivelyOnline ? 'Online' : simulateOffline ? 'Offline (Test)' : 'Offline'}
+            </span>
+          </button>
+
+          {isAdminUser && (
+            <button
+              type="button"
+              onClick={onOpenAdminPortal}
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-[#CBDAC7] bg-[#EFF7EF] text-xs font-semibold text-[#145318] hover:bg-[#DFEFDF] whitespace-nowrap shrink-0"
+            >
+              <Shield className="w-3.5 h-3.5 text-[#166B1A]" />
+              Admin Web
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowProfileEditor(true)}
+            className="min-h-[36px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#D9E2D6] bg-[#F5F9F2] text-xs font-medium text-[#0F1F14] hover:bg-[#E8F1E4] whitespace-nowrap shrink-0"
+            aria-label="Worker Profile"
+          >
+            {safeJpegDataUrl(workerProfile.profilePhotoData) ? (
+              <img
+                src={safeJpegDataUrl(workerProfile.profilePhotoData)}
+                alt={workerProfile.fullName}
+                className="w-5 h-5 rounded-full object-cover"
+              />
+            ) : (
+              <UserCircle2 className="w-4 h-4 text-[#166B1A]" />
+            )}
+            <span className="hidden md:inline max-w-[120px] truncate">
+              {workerProfile.fullName}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSignOutClick}
+            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-[#0F1F14] hover:bg-[#EFF4EC]"
+            aria-label="Sign out"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
+        {syncMessage && (
+          <div className="no-print p-3.5 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] text-xs text-[#145318] flex items-center justify-between gap-3">
+            <span>{syncMessage}</span>
+            <button
+              type="button"
+              onClick={() => setSyncMessage('')}
+              className="font-semibold text-[#166B1A] hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <FlaggedActivityBanner
+          activities={cloudActivities}
+          scopeKey={`worker_${uid}`}
+          onInspectActivity={(act) => setInspectedActivity({ activity: act })}
+        />
+
+        {/* TAB 1: FIELD WORK */}
+        {activeTab === 'field-work' && (
+          <div className="space-y-6">
+            {/* Field Work Action Card */}
+            <section className="bg-gradient-to-br from-[#EFF7EF] via-white to-[#FEF9E7] border border-[#BBD9BC] rounded-2xl p-5 sm:p-6">
+              {!canLogFieldWork && (
+                <div className="mb-4 p-4 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] text-xs text-[#784905]">
+                  Your worker registration is currently{' '}
+                  <span className="font-semibold">{workerProfile.status}</span>. An
+                  administrator must approve your account in the Admin Web Portal
+                  before field submissions can sync to the cloud.
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <div className="text-sm font-bold text-[#0C3B1A]">
+                    Start New Field Deployment Log
+                  </div>
+                  <p className="text-xs text-[#2F5E34] mt-0.5">
+                    Select any of the 70 Maasin City barangays, choose your field
+                    activity, and capture a GPS-embedded photo.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!canLogFieldWork}
+                  onClick={() => setShowFieldWorkModal(true)}
+                  className="min-h-[48px] inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#166B1A] text-white text-sm font-semibold hover:bg-[#115515] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 shadow-xs"
+                >
+                  <Plus className="w-4 h-4 text-[#F0B418]" />
+                  Log Field Work
+                </button>
+              </div>
+            </section>
+
+            {/* Quick Summary Metrics — Logo Color Palette Cards */}
+            <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-[#EFF7EF] border border-[#BBD9BC] rounded-2xl p-4">
+                <div className="text-xs font-semibold text-[#145318]">
+                  Logged Today
+                </div>
+                <div className="text-2xl font-bold text-[#0C3B1A] mt-1 tabular-nums">
+                  {todayCount}
+                </div>
+                <div className="text-xs text-[#2E6B34] mt-1 tabular-nums">
+                  {todayStr}
+                </div>
+              </div>
+
+              <div className="bg-[#FEF9E7] border border-[#E9CA79] rounded-2xl p-4">
+                <div className="text-xs font-semibold text-[#784905]">
+                  Pending Auto-Upload
+                </div>
+                <div className="text-2xl font-bold text-[#683E04] mt-1 tabular-nums">
+                  {queuedItems.length}
+                </div>
+                <div className="text-xs text-[#925808] mt-1">
+                  {queuedItems.length > 0 ? 'Waiting for sync' : 'All synced'}
+                </div>
+              </div>
+
+              <div className="bg-[#EFF8FC] border border-[#BAE0F0] rounded-2xl p-4">
+                <div className="text-xs font-semibold text-[#075985]">
+                  This Month Logs
+                </div>
+                <div className="text-2xl font-bold text-[#0C4A6E] mt-1 tabular-nums">
+                  {monthActivities.length}
+                </div>
+                <div className="text-xs text-[#0369A1] mt-1">
+                  {formatMonthTitle(calYear, calMonth)}
+                </div>
+              </div>
+
+              <div className="bg-[#FBF5F0] border border-[#E0C6B4] rounded-2xl p-4">
+                <div className="text-xs font-semibold text-[#5C3422]">
+                  Barangays Visited
+                </div>
+                <div className="text-2xl font-bold text-[#4A2819] mt-1 tabular-nums">
+                  {coveredBarangays.size} / 70
+                </div>
+                <div className="text-xs text-[#7A4A31] mt-1">
+                  Maasin City Coverage
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: FIELD ACTIVITIES (LIST, AUTO-UPLOAD QUEUE, CALENDAR & DTR) */}
+        {activeTab === 'activities' && (
+          <div className="space-y-6">
+            {/* Fused Field Activities View Switcher */}
+            <section className="no-print bg-[#F5F9F2] border border-[#CBDAC7] rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-[#0F1F14]">
+                  Field Activities
+                </h2>
+                <p className="text-xs text-[#2F5E34] mt-0.5">
+                  View uploaded reports, auto-upload queue, monthly calendar, and DTR.
+                </p>
+              </div>
+              <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 bg-[#E6EFE3] rounded-xl w-full sm:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setActivitiesSubView('list')}
+                  className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activitiesSubView === 'list'
+                      ? 'bg-[#166B1A] text-white shadow-xs'
+                      : 'text-[#145318] hover:bg-white/70'
+                  }`}
+                >
+                  <ClipboardList className="w-3.5 h-3.5" />
+                  Activities
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivitiesSubView('calendar')}
+                  className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activitiesSubView === 'calendar'
+                      ? 'bg-[#166B1A] text-white shadow-xs'
+                      : 'text-[#145318] hover:bg-white/70'
+                  }`}
+                >
+                  <CalendarIcon className="w-3.5 h-3.5" />
+                  Calendar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActivitiesSubView('dtr')}
+                  className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    activitiesSubView === 'dtr'
+                      ? 'bg-[#166B1A] text-white shadow-xs'
+                      : 'text-[#145318] hover:bg-white/70'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  DTR Form
+                </button>
+              </div>
+            </section>
+
+            {activitiesSubView === 'list' && (
+              <>
+                {/* Offline Auto-Upload Queue Panel */}
+                <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-bold text-[#0F1F14]">
+                        Auto-Upload Queue ({queuedItems.length})
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Field logs captured offline are safely stored on your device and
+                        automatically upload when connected to the internet.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!isEffectivelyOnline || syncing || queuedItems.length === 0}
+                      onClick={syncPendingQueue}
+                      className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                      {syncing ? 'Uploading...' : 'Sync Now'}
+                    </button>
+                  </div>
+
+                  {queuedItems.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] text-xs text-[#145318] flex items-center gap-2.5">
+                      <CloudUpload className="w-4 h-4 text-[#166B1A] shrink-0" />
+                      All field activities are synchronized with the cloud database.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
+                      {queuedItems.map((item) => (
+                        <div
+                          key={item.id}
+                          className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 text-xs text-[#784905] font-semibold">
+                              <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                              Queued Offline · Brgy. {item.barangay}
+                            </div>
+                            <div className="text-sm font-semibold text-slate-900 mt-0.5">
+                              {item.activityType}
+                            </div>
+                            <div className="text-xs text-slate-600 mt-0.5 tabular-nums">
+                              {item.activityDate} {item.timeLogged} · GPS:{' '}
+                              {item.latitude.toFixed(5)}, {item.longitude.toFixed(5)}
+                            </div>
+                            {item.lastError && (
+                              <div className="text-xs text-red-700 mt-1">
+                                Last sync error: {item.lastError}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInspectedActivity({
+                                activity: {
+                                  ...item,
+                                  hasPhoto: true,
+                                  verificationStatus: 'submitted',
+                                  adminNotes: '',
+                                },
+                                offlineImageData: item.imageData,
+                              })
+                            }
+                            className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap shrink-0"
+                          >
+                            View GPS Photo
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                {/* Synced Cloud Field Activities */}
+                <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 sm:p-6 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-base font-bold text-[#0F1F14]">
+                        Uploaded Field Activities ({filteredCloudActivities.length})
+                      </h2>
+                      <p className="text-xs text-slate-600">
+                        Real-time synchronized field reports stored in Firestore.
+                      </p>
+                    </div>
+                    <input
+                      type="text"
+                      value={activitySearch}
+                      onChange={(e) => setActivitySearch(e.target.value)}
+                      placeholder="Filter by barangay, date, or activity..."
+                      className="min-h-[40px] w-full sm:w-64 rounded-xl border border-[#CBDAC7] px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                    />
+                  </div>
+
+                  {loadingActivities ? (
+                    <div className="space-y-2.5">
+                      {[1, 2, 3].map((n) => (
+                        <div
+                          key={n}
+                          className="h-16 rounded-xl bg-[#EFF4EC] animate-pulse"
+                        />
+                      ))}
+                    </div>
+                  ) : filteredCloudActivities.length === 0 ? (
+                    <div className="text-center py-10 px-4 border border-dashed border-[#CBDAC7] bg-[#FAFCF8] rounded-xl">
+                      <p className="text-sm text-slate-600">
+                        No uploaded field activities match your filter yet.
+                      </p>
+                      {canLogFieldWork && (
+                        <button
+                          type="button"
+                          onClick={() => setShowFieldWorkModal(true)}
+                          className="mt-3 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#166B1A] text-white text-xs font-semibold hover:bg-[#115515]"
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          Log First Field Activity
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#E5ECE2] border border-[#D9E2D6] rounded-xl overflow-hidden">
+                      {filteredCloudActivities.map((act) => (
+                        <button
+                          key={act.id}
+                          type="button"
+                          onClick={() => setInspectedActivity({ activity: act })}
+                          className={`w-full text-left p-4 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                            act.verificationStatus === 'flagged'
+                              ? 'bg-red-50/75 hover:bg-red-50'
+                              : 'hover:bg-[#F7FAF5]'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs text-slate-500 tabular-nums">
+                              Brgy. {act.barangay} · {act.activityDate} {act.timeLogged} ·{' '}
+                              <span
+                                className={`font-semibold capitalize ${
+                                  act.verificationStatus === 'verified'
+                                    ? 'text-[#166B1A]'
+                                    : act.verificationStatus === 'flagged'
+                                      ? 'text-red-700'
+                                      : 'text-[#075985]'
+                                }`}
+                              >
+                                {act.verificationStatus}
+                              </span>
+                            </div>
+                            <div className="text-sm font-semibold text-slate-900 mt-0.5">
+                              {act.activityType}
+                            </div>
+                            <p className="text-xs text-slate-600 truncate max-w-xl mt-0.5">
+                              {act.description}
+                            </p>
+                            {act.verificationStatus === 'flagged' && (
+                              <p className="text-xs text-red-700 font-medium mt-1 truncate max-w-xl">
+                                Flagged Note:{' '}
+                                {act.adminNotes?.trim() ||
+                                  'Needs verification review. Tap to inspect.'}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 text-xs font-mono text-[#166B1A] tabular-nums shrink-0">
+                            <MapPin className="w-3.5 h-3.5 text-[#0891C7]" />
+                            {act.latitude.toFixed(4)}, {act.longitude.toFixed(4)}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+
+            {activitiesSubView === 'calendar' && (
+              <>
+                <section className="no-print bg-white border border-[#D9E2D6] rounded-2xl p-5 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                    <div>
+                      <h2 className="text-lg font-bold text-[#0F1F14]">
+                        {formatMonthTitle(calYear, calMonth)}
+                      </h2>
+                      <p className="text-xs text-slate-600">
+                        Tap a date to inspect your logged field work for that day.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => shiftMonth(-1)}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-[#CBDAC7] hover:bg-[#F5F9F2]"
+                        aria-label="Previous month"
+                      >
+                        <ChevronLeft className="w-4 h-4 text-[#145318]" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => shiftMonth(1)}
+                        className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-[#CBDAC7] hover:bg-[#F5F9F2]"
+                        aria-label="Next month"
+                      >
+                        <ChevronRight className="w-4 h-4 text-[#145318]" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-semibold text-[#145318] mb-2">
+                    {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
+                      <div key={d} className="py-1">
+                        {d}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-7 gap-1.5">
+                    {calendarDays.map((dayNum, idx) => {
+                      if (!dayNum) {
+                        return <div key={`empty-${idx}`} className="h-14 sm:h-16" />;
+                      }
+                      const dateStr = `${currentYm}-${String(dayNum).padStart(2, '0')}`;
+                      const dayLogs = activitiesByDate.get(dateStr) || [];
+                      const isSelected = selectedDateStr === dateStr;
+                      const isToday = dateStr === todayStr;
+
+                      return (
+                        <button
+                          key={dateStr}
+                          type="button"
+                          onClick={() => setSelectedDateStr(dateStr)}
+                          className={`h-14 sm:h-16 rounded-xl border p-1.5 flex flex-col items-center justify-between transition-colors tabular-nums ${
+                            isSelected
+                              ? 'border-[#166B1A] bg-[#EFF7EF] text-[#0C3B1A]'
+                              : isToday
+                                ? 'border-[#D99B06] bg-[#FEF9E7]/70 text-[#0F1F14]'
+                                : 'border-[#D9E2D6] bg-white text-slate-800 hover:bg-[#F5F9F2]'
+                          }`}
+                        >
+                          <span className="text-xs font-semibold">{dayNum}</span>
+                          {dayLogs.length > 0 ? (
+                            <span className="text-[10px] font-semibold text-[#166B1A]">
+                              {dayLogs.length} {dayLogs.length === 1 ? 'log' : 'logs'}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-300">—</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                <section className="no-print bg-white border border-[#D9E2D6] rounded-2xl p-5 sm:p-6">
+                  <h3 className="text-sm font-bold text-[#0F1F14] tabular-nums mb-3">
+                    Activities on {selectedDateStr} ({selectedDayActivities.length})
+                  </h3>
+                  {selectedDayActivities.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No field activities recorded on this date.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-[#E5ECE2] border border-[#D9E2D6] rounded-xl overflow-hidden">
+                      {selectedDayActivities.map((act) => (
+                        <button
+                          key={act.id}
+                          type="button"
+                          onClick={() =>
+                            setInspectedActivity({
+                              activity: act,
+                              offlineImageData: act.offlineImageData,
+                            })
+                          }
+                          className="w-full text-left p-3.5 hover:bg-[#F7FAF5] flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs text-slate-500 tabular-nums">
+                              {act.timeLogged} · Brgy. {act.barangay}
+                              {act.isQueuedOffline ? ' · Queued Offline' : ''}
+                            </div>
+                            <div className="text-sm font-semibold text-slate-900">
+                              {act.activityType}
+                            </div>
+                          </div>
+                          <span className="text-xs font-semibold text-[#166B1A] shrink-0">
+                            Inspect Photo
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+
+            {activitiesSubView === 'dtr' && (
+              <>
+                <section className="no-print bg-white border border-[#D9E2D6] rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-bold text-[#0F1F14]">
+                      {formatMonthTitle(calYear, calMonth)} — Field Work DTR
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Switch months to review or print your monthly field work record.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => shiftMonth(-1)}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-[#CBDAC7] hover:bg-[#F5F9F2]"
+                      aria-label="Previous month"
+                    >
+                      <ChevronLeft className="w-4 h-4 text-[#145318]" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => shiftMonth(1)}
+                      className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-[#CBDAC7] hover:bg-[#F5F9F2]"
+                      aria-label="Next month"
+                    >
+                      <ChevronRight className="w-4 h-4 text-[#145318]" />
+                    </button>
+                  </div>
+                </section>
+
+                <DtrFormView
+                  worker={workerProfile}
+                  activities={cloudActivities}
+                  year={calYear}
+                  monthIndex0={calMonth}
+                />
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: FIELD WORK PLAN (CALENDAR OF ACTIVITIES) */}
+        {activeTab === 'plan' && (
+          <FieldWorkPlanCalendar
+            plans={combinedPlans}
+            currentWorker={workerProfile}
+            viewMode={planViewMode}
+            onViewModeChange={setPlanViewMode}
+            focusedDateStr={planFocusDate}
+            title="Field Work Plan — Calendar of Activities"
+            subtitle="View your scheduled field work dates, times, activities, and locations."
+            canDeletePlan={() => true}
+            onDeletePlan={handleDeletePlan}
+            onAddPlan={
+              canLogFieldWork
+                ? (dateStr) => {
+                    setPlanDefaultDate(dateStr);
+                    setShowPlanModal(true);
+                  }
+                : undefined
+            }
+          />
+        )}
+      </main>
+
+      {/* Bottom Navigation Bar: Field Work · Field Activities · Field Work Plan */}
+      <nav
+        aria-label="Primary Field Worker Navigation"
+        className="no-print fixed bottom-0 left-0 right-0 z-40 h-16 pb-safe bg-white/95 backdrop-blur-md border-t border-[#D9E2D6]"
+      >
+        <div className="max-w-xl mx-auto h-full grid grid-cols-3 items-center">
+          <button
+            type="button"
+            onClick={() => setActiveTab('field-work')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-1 transition-colors ${
+              activeTab === 'field-work'
+                ? 'text-[#166B1A] font-semibold'
+                : 'text-slate-500 hover:text-[#145318]'
+            }`}
+          >
+            <Camera className="w-5 h-5" />
+            <span className="text-[11px] tracking-tight whitespace-nowrap">
+              Field Work
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('activities')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-1 relative transition-colors ${
+              activeTab === 'activities'
+                ? 'text-[#166B1A] font-semibold'
+                : 'text-slate-500 hover:text-[#145318]'
+            }`}
+          >
+            <div className="relative">
+              <ClipboardList className="w-5 h-5" />
+              {queuedItems.length > 0 && (
+                <span
+                  className={`absolute -top-1 ${
+                    unreadFlaggedCount > 0 ? '-left-2.5' : '-right-2.5'
+                  } px-1 min-w-[16px] h-4 rounded-md bg-[#D99B06] text-white text-[10px] font-bold flex items-center justify-center tabular-nums`}
+                >
+                  {queuedItems.length}
+                </span>
+              )}
+              {unreadFlaggedCount > 0 && (
+                <span
+                  aria-label={`${unreadFlaggedCount} flagged activities`}
+                  className="absolute -top-1 -right-2.5 px-1 min-w-[16px] h-4 rounded-md bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums"
+                >
+                  {unreadFlaggedCount}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] tracking-tight whitespace-nowrap">
+              Field Activities
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('plan')}
+            className={`min-h-[48px] flex flex-col items-center justify-center gap-1 relative transition-colors ${
+              activeTab === 'plan'
+                ? 'text-[#166B1A] font-semibold'
+                : 'text-slate-500 hover:text-[#145318]'
+            }`}
+          >
+            <div className="relative">
+              <CalendarPlus className="w-5 h-5" />
+              {pendingPlans.length > 0 && (
+                <span className="absolute -top-1 -right-2.5 px-1 min-w-[16px] h-4 rounded-md bg-[#D99B06] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                  {pendingPlans.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] tracking-tight whitespace-nowrap">
+              Field Work Plan
+            </span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Field Work Popup Form */}
+      {showFieldWorkModal && (
+        <FieldWorkFormModal
+          worker={workerProfile}
+          isOnline={isEffectivelyOnline}
+          plans={combinedPlans}
+          onClose={() => setShowFieldWorkModal(false)}
+          onSubmitActivity={handleSubmitFieldWork}
+          onUpdatePlan={handleUpdatePlan}
+          onCreatePlan={async (plan) => {
+            await savePlanRecord(plan);
+          }}
+        />
+      )}
+
+      {/* Field Work Plan Popup Form */}
+      {showPlanModal && (
+        <FieldWorkPlanFormModal
+          worker={workerProfile}
+          isOnline={isEffectivelyOnline}
+          defaultDate={planDefaultDate}
+          onClose={() => setShowPlanModal(false)}
+          onSubmitPlan={handleSubmitPlan}
+        />
+      )}
+
+      {/* Photo & GPS Location Inspector */}
+      {inspectedActivity && (
+        <PhotoInspectorModal
+          activity={inspectedActivity.activity}
+          offlineImageData={inspectedActivity.offlineImageData}
+          onClose={() => setInspectedActivity(null)}
+        />
+      )}
+    </div>
+  );
+};
