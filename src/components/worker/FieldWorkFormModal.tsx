@@ -8,6 +8,7 @@ import {
   Clock,
   Compass,
   Edit3,
+  FolderOpen,
   Loader2,
   MapPin,
   RefreshCw,
@@ -35,11 +36,22 @@ import {
 } from '../../lib/cameraGps';
 import { formatPlanTimeRange } from '../../lib/dtrUtils';
 import {
+  connectCurrentAccountDrive,
+  connectSeparateGoogleDriveAccount,
+} from '../../lib/firebase';
+import {
+  getConnectedDriveEmail,
+  getDriveAccessToken,
+  GOOGLE_DRIVE_FOLDER_NAME,
+  subscribeDriveConnectionChange,
+} from '../../lib/googleDrive';
+import {
   PendingFieldWorkPlan,
   QueuedFieldActivity,
   WorkerProfile,
 } from '../../types/fieldWork';
 import { DisplayFieldWorkPlan } from '../shared/FieldWorkPlanCalendar';
+import { GoogleDriveButton } from '../shared/GoogleDriveButton';
 
 interface FieldWorkFormModalProps {
   worker: WorkerProfile;
@@ -87,6 +99,42 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
   onCreatePlan,
 }) => {
   const todayStr = useMemo(() => formatLocalActivityDate(new Date()), []);
+  const [driveConnected, setDriveConnected] = useState(() =>
+    Boolean(getDriveAccessToken())
+  );
+  const [driveEmail, setDriveEmail] = useState<string | null>(() =>
+    getConnectedDriveEmail()
+  );
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [driveConnectError, setDriveConnectError] = useState('');
+
+  useEffect(() => {
+    const syncDrive = () => {
+      setDriveConnected(Boolean(getDriveAccessToken()));
+      setDriveEmail(getConnectedDriveEmail());
+    };
+    syncDrive();
+    return subscribeDriveConnectionChange(syncDrive);
+  }, []);
+
+  const handleConnectDriveInModal = async (mode: 'current' | 'separate') => {
+    setConnectingDrive(true);
+    setDriveConnectError('');
+    try {
+      const res =
+        mode === 'separate'
+          ? await connectSeparateGoogleDriveAccount()
+          : await connectCurrentAccountDrive();
+      setDriveConnected(true);
+      setDriveEmail(res.email);
+    } catch (err) {
+      setDriveConnectError(
+        err instanceof Error ? err.message : 'Unable to connect Google Drive.'
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
 
   const sortedPlans = useMemo(() => {
     const todays = plans.filter((p) => p.planDate === todayStr);
@@ -1041,6 +1089,55 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Google Drive Photo Storage Status */}
+          {isOnline && (
+            <div
+              className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                driveConnected
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-amber-50 border-amber-200 text-amber-950'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="font-semibold flex items-center gap-1.5">
+                    <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                    {driveConnected
+                      ? `Google Drive Ready (${driveEmail || 'Connected'})`
+                      : 'Google Drive Connection Needed for Instant Upload'}
+                  </div>
+                  <p className="text-[11px] opacity-90">
+                    {driveConnected
+                      ? `Photo uploads to "${GOOGLE_DRIVE_FOLDER_NAME}" in Google Drive; only the link is stored in Firebase.`
+                      : 'Connect Google Drive now so the photo uploads straight to Google Drive, or submit to queue locally.'}
+                  </p>
+                </div>
+              </div>
+              {!driveConnected && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <GoogleDriveButton
+                    label={connectingDrive ? 'Connecting...' : 'Connect Google Drive'}
+                    disabled={connectingDrive}
+                    onClick={() => void handleConnectDriveInModal('current')}
+                  />
+                  <button
+                    type="button"
+                    disabled={connectingDrive}
+                    onClick={() => void handleConnectDriveInModal('separate')}
+                    className="min-h-[38px] px-3 py-1.5 rounded-full border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60"
+                  >
+                    Use Dedicated Drive Account
+                  </button>
+                </div>
+              )}
+              {driveConnectError && (
+                <div className="text-[11px] text-red-700 font-medium">
+                  {driveConnectError}
+                </div>
+              )}
+            </div>
+          )}
 
           {formError && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700">

@@ -2,6 +2,7 @@ export type WorkerStatus = 'pending' | 'approved' | 'suspended';
 export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
 export type GpsSource = 'gps' | 'approximate';
 export type AdminRole = 'main' | 'office_admin';
+export type PhotoStorageProvider = 'google_drive' | 'firestore';
 
 export interface AdminUser {
   uid: string;
@@ -63,6 +64,11 @@ export interface FieldActivity {
   gpsSource: GpsSource;
   photoId: string;
   hasPhoto: boolean;
+  photoStorage?: PhotoStorageProvider;
+  driveFileId?: string;
+  driveFilePath?: string;
+  driveWebViewLink?: string;
+  driveImageUrl?: string;
   verificationStatus: VerificationStatus;
   adminNotes: string;
   createdAt?: unknown;

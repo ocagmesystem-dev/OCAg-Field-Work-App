@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
   LogOut,
@@ -863,7 +864,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setReportsError('');
     setDeletingActivityId(act.id);
     try {
-      await adminDeleteActivity(act.id, act.photoId);
+      await adminDeleteActivity(act.id, act.photoId, act.driveFileId);
       setConfirmDeleteActivityId(null);
     } catch (err) {
       setReportsError(
@@ -910,6 +911,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       'gps_source',
       'photo_id',
       'has_photo',
+      'photo_storage',
+      'drive_file_path',
+      'drive_link',
       'verification_status',
       'admin_notes',
       'created_at_iso',
@@ -937,6 +941,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         a.gpsSource,
         a.photoId,
         a.hasPhoto ? 'true' : 'false',
+        a.photoStorage || 'firestore',
+        a.driveFilePath || '',
+        a.driveWebViewLink || '',
         a.verificationStatus,
         a.adminNotes || '',
         formatTimestampIso(a.createdAt),
@@ -1594,6 +1601,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                   <Eye className="w-3.5 h-3.5" />
                                   Photo & GPS
                                 </button>
+                                {act.driveWebViewLink && (
+                                  <a
+                                    href={act.driveWebViewLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDAC7] bg-white text-[#145318] font-medium hover:bg-[#F5F9F2]"
+                                    title={act.driveFilePath || 'Open photo in Google Drive'}
+                                  >
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    Drive
+                                  </a>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -1611,9 +1630,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                       type="button"
                                       disabled={deletingActivityId === act.id}
                                       onClick={() => handleConfirmDeleteActivity(act)}
+                                      title={
+                                        act.driveFileId
+                                          ? 'Delete activity record and remove linked photo from Google Drive if accessible'
+                                          : 'Delete activity record and linked photo'
+                                      }
                                       className="px-2 py-1 rounded-lg bg-red-600 text-white text-[11px] font-semibold hover:bg-red-700 disabled:opacity-50"
                                     >
-                                      {deletingActivityId === act.id ? 'Deleting...' : 'Confirm'}
+                                      {deletingActivityId === act.id
+                                        ? 'Deleting...'
+                                        : act.driveFileId
+                                          ? 'Delete Record & Drive'
+                                          : 'Confirm Delete'}
                                     </button>
                                     <button
                                       type="button"

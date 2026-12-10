@@ -21,6 +21,7 @@ import {
   setFirestoreNetworkEnabled,
   signOutUser,
 } from './lib/firebase';
+import { clearDriveAccessToken } from './lib/googleDrive';
 import { AdminRole, WorkerProfile } from './types/fieldWork';
 
 const AdminPortal = lazy(() =>
@@ -185,6 +186,7 @@ function AppContent() {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       const cached = loadCachedSession();
       if (!firebaseUser) {
+        clearDriveAccessToken();
         void setFirestoreNetworkEnabled(false);
         if (
           typeof navigator !== 'undefined' &&

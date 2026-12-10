@@ -11,12 +11,15 @@ import {
   Calendar as CalendarIcon,
   CalendarPlus,
   Camera,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
   CloudOff,
   CloudUpload,
+  ExternalLink,
   FileText,
+  FolderOpen,
   LogOut,
   MapPin,
   Plus,
@@ -30,6 +33,8 @@ import { safeJpegDataUrl } from '../../lib/cameraGps';
 import { formatMonthTitle, formatYearMonth, getDaysInMonth } from '../../lib/dtrUtils';
 import {
   auth,
+  connectCurrentAccountDrive,
+  connectSeparateGoogleDriveAccount,
   createFieldWorkPlan,
   db,
   deleteFieldWorkPlan,
@@ -46,6 +51,13 @@ import {
   updatePendingPlanError,
   uploadFieldActivityWithPhoto,
 } from '../../lib/firebase';
+import {
+  DriveAuthRequiredError,
+  getConnectedDriveEmail,
+  getDriveAccessToken,
+  GOOGLE_DRIVE_FOLDER_NAME,
+  subscribeDriveConnectionChange,
+} from '../../lib/googleDrive';
 import {
   enqueueOfflineActivity,
   getQueuedActivities,
@@ -70,6 +82,7 @@ import {
   FlaggedActivityBanner,
   FlaggedNotificationsBell,
 } from '../shared/FlaggedNotificationsBell';
+import { GoogleDriveButton } from '../shared/GoogleDriveButton';
 import { PhotoInspectorModal } from '../shared/PhotoInspectorModal';
 import { PWAInstallButton } from '../shared/PWAInstallButton';
 import { FieldWorkFormModal } from './FieldWorkFormModal';
@@ -92,7 +105,7 @@ interface WorkerPortalProps {
   onSignOut?: () => Promise<void>;
 }
 
-const UPLOAD_TIMEOUT_MS = 7000;
+const UPLOAD_TIMEOUT_MS = 20000;
 
 async function uploadWithTimeout(item: QueuedFieldActivity): Promise<void> {
   await Promise.race([
@@ -140,6 +153,14 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   );
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
+  const [driveConnected, setDriveConnected] = useState(() =>
+    Boolean(getDriveAccessToken())
+  );
+  const [driveAccountEmail, setDriveAccountEmail] = useState<string | null>(() =>
+    getConnectedDriveEmail()
+  );
+  const [connectingDrive, setConnectingDrive] = useState(false);
+  const [driveError, setDriveError] = useState('');
 
   // Cloud Activities & Field Work Plans (initialized from localStorage offline cache)
   const [cloudActivities, setCloudActivities] = useState<FieldActivity[]>(() =>
@@ -172,6 +193,47 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   const [activitiesSubView, setActivitiesSubView] = useState<
     'list' | 'calendar' | 'dtr'
   >('list');
+
+  useEffect(() => {
+    const syncDriveState = () => {
+      setDriveConnected(Boolean(getDriveAccessToken()));
+      setDriveAccountEmail(getConnectedDriveEmail());
+    };
+    syncDriveState();
+    return subscribeDriveConnectionChange(syncDriveState);
+  }, []);
+
+  const handleConnectDrive = async (mode: 'current' | 'separate') => {
+    setConnectingDrive(true);
+    setDriveError('');
+    try {
+      const result =
+        mode === 'separate'
+          ? await connectSeparateGoogleDriveAccount()
+          : await connectCurrentAccountDrive();
+      setDriveConnected(true);
+      setDriveAccountEmail(result.email);
+      setSyncMessage(
+        `Google Drive connected${
+          result.email ? ` (${result.email})` : ''
+        }. Field photos will be saved to "${GOOGLE_DRIVE_FOLDER_NAME}" and only their links will be stored in Firebase.`
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to connect Google Drive right now.';
+      setDriveError(
+        mode === 'separate' &&
+          (msg.toLowerCase().includes('origin') ||
+            msg.toLowerCase().includes('popup'))
+          ? `${msg} Tip: You can also click Sign Out and sign in directly with your dedicated Google Drive account.`
+          : msg
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
 
   const refreshQueue = useCallback(async () => {
     const items = await getQueuedActivities(uid);
@@ -310,35 +372,46 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     }
     const items = await getQueuedActivities(uid);
     const queuedPlansList = getPendingPlans(uid);
-    if (items.length === 0 && queuedPlansList.length === 0) return;
+    const hasDriveToken = Boolean(getDriveAccessToken());
+    if ((items.length === 0 || !hasDriveToken) && queuedPlansList.length === 0) {
+      return;
+    }
 
     setSyncing(true);
     setSyncMessage('');
     let uploadedCount = 0;
     let uploadedPlansCount = 0;
+    let driveAuthBlocked = false;
 
-    for (const item of items) {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        break;
-      }
-      try {
-        await uploadWithTimeout({
-          ...item,
-          workerName: workerProfile.fullName,
-          employeeId: workerProfile.employeeId,
-          department: workerProfile.department,
-        });
-        await removeQueuedActivity(item.id);
-        uploadedCount++;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Upload failed';
-        await updateQueuedActivityError(item.id, msg);
-        if (
-          msg.toLowerCase().includes('timeout') ||
-          msg.toLowerCase().includes('offline') ||
-          msg.toLowerCase().includes('unavailable')
-        ) {
+    if (items.length > 0 && hasDriveToken) {
+      for (const item of items) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
           break;
+        }
+        try {
+          await uploadWithTimeout({
+            ...item,
+            workerName: workerProfile.fullName,
+            employeeId: workerProfile.employeeId,
+            department: workerProfile.department,
+          });
+          await removeQueuedActivity(item.id);
+          uploadedCount++;
+        } catch (err) {
+          if (err instanceof DriveAuthRequiredError) {
+            driveAuthBlocked = true;
+            setDriveError(err.message);
+            break;
+          }
+          const msg = err instanceof Error ? err.message : 'Upload failed';
+          await updateQueuedActivityError(item.id, msg);
+          if (
+            msg.toLowerCase().includes('timeout') ||
+            msg.toLowerCase().includes('offline') ||
+            msg.toLowerCase().includes('unavailable')
+          ) {
+            break;
+          }
         }
       }
     }
@@ -377,27 +450,44 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     await refreshQueue();
     setPendingPlans(getPendingPlans(uid));
     setSyncing(false);
-    if (uploadedCount > 0 || uploadedPlansCount > 0) {
+    if (driveAuthBlocked) {
+      setSyncMessage(
+        'Reconnect Google Drive to upload queued field photos to Google Drive.'
+      );
+    } else if (uploadedCount > 0 || uploadedPlansCount > 0) {
       const parts: string[] = [];
       if (uploadedCount > 0) {
         parts.push(
-          `${uploadedCount} field ${uploadedCount === 1 ? 'activity' : 'activities'}`
+          `${uploadedCount} field ${
+            uploadedCount === 1 ? 'photo' : 'photos'
+          } uploaded to Google Drive (links saved in Firebase)`
         );
       }
       if (uploadedPlansCount > 0) {
         parts.push(
-          `${uploadedPlansCount} field work ${uploadedPlansCount === 1 ? 'plan' : 'plans'}`
+          `${uploadedPlansCount} field work ${
+            uploadedPlansCount === 1 ? 'plan' : 'plans'
+          }`
         );
       }
-      setSyncMessage(`Automatically uploaded ${parts.join(' and ')} to cloud.`);
+      setSyncMessage(`Synced ${parts.join(' and ')}.`);
     }
   }, [isEffectivelyOnline, syncing, workerProfile, isAdminUser, uid, refreshQueue]);
 
   useEffect(() => {
-    if (isEffectivelyOnline && (queuedItems.length > 0 || pendingPlans.length > 0)) {
+    if (
+      isEffectivelyOnline &&
+      ((queuedItems.length > 0 && driveConnected) || pendingPlans.length > 0)
+    ) {
       syncPendingQueue();
     }
-  }, [isEffectivelyOnline, queuedItems.length, pendingPlans.length, syncPendingQueue]);
+  }, [
+    isEffectivelyOnline,
+    queuedItems.length,
+    pendingPlans.length,
+    driveConnected,
+    syncPendingQueue,
+  ]);
 
   // Periodic background retry in case mobile OS resumes Wi-Fi/Cellular without firing window 'online'
   useEffect(() => {
@@ -414,15 +504,21 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       isEffectivelyOnline &&
       liveOnline &&
       Boolean(auth.currentUser) &&
+      Boolean(getDriveAccessToken()) &&
       (workerProfile?.status === 'approved' || isAdminUser);
 
     if (canUploadNow) {
       try {
         await uploadWithTimeout(item);
-        setSyncMessage('Field work activity and GPS photo uploaded to cloud.');
+        setSyncMessage(
+          'Field photo uploaded to Google Drive and link saved in Firebase.'
+        );
         setActiveTab('activities');
         return;
-      } catch {
+      } catch (err) {
+        if (err instanceof DriveAuthRequiredError) {
+          setDriveError(err.message);
+        }
         // Fall back immediately to offline queue if upload fails or times out
       }
     }
@@ -430,7 +526,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     await enqueueOfflineActivity(item);
     await refreshQueue();
     setSyncMessage(
-      'Saved to offline queue. It will automatically upload when connected to the internet.'
+      isEffectivelyOnline && liveOnline && !getDriveAccessToken()
+        ? 'Saved to queue. Connect Google Drive to upload the photo to Google Drive and store its link in Firebase.'
+        : 'Saved to offline queue. It will automatically upload to Google Drive when connected.'
     );
     setActiveTab('activities');
   };
@@ -838,6 +936,77 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               </div>
             </section>
 
+            {/* Google Drive Photo Storage Status Card */}
+            <section
+              className={`rounded-2xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                driveConnected
+                  ? 'bg-[#EFF7EF] border-[#BBD9BC]'
+                  : 'bg-[#FEF9E7] border-[#E9CA79]'
+              }`}
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2 text-xs font-bold text-[#0F1F14]">
+                  {driveConnected ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#166B1A] shrink-0" />
+                  ) : (
+                    <FolderOpen className="w-4 h-4 text-[#925808] shrink-0" />
+                  )}
+                  <span>
+                    {driveConnected
+                      ? 'Google Drive Photo Storage Connected'
+                      : 'Connect Google Drive for Field Photo Storage'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-700 leading-relaxed">
+                  {driveConnected ? (
+                    <>
+                      Uploading photos to{' '}
+                      <span className="font-semibold">
+                        {driveAccountEmail || email}
+                      </span>{' '}
+                      ({GOOGLE_DRIVE_FOLDER_NAME} folder). Firebase stores only
+                      the Google Drive link.
+                    </>
+                  ) : (
+                    <>
+                      Photos are stored in Google Drive ({GOOGLE_DRIVE_FOLDER_NAME})
+                      so Firebase only stores the file path link. Connect your
+                      Google Drive account or switch to your dedicated Drive
+                      storage account.
+                    </>
+                  )}
+                </p>
+                {driveError && (
+                  <p className="text-xs text-red-700 font-medium pt-0.5">
+                    {driveError}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!driveConnected && (
+                  <GoogleDriveButton
+                    label={
+                      connectingDrive ? 'Connecting...' : 'Connect Google Drive'
+                    }
+                    disabled={connectingDrive || !isEffectivelyOnline}
+                    onClick={() => void handleConnectDrive('current')}
+                  />
+                )}
+                <button
+                  type="button"
+                  disabled={connectingDrive || !isEffectivelyOnline}
+                  onClick={() => void handleConnectDrive('separate')}
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#166B1A]" />
+                  {driveConnected
+                    ? 'Use Different Drive Account'
+                    : 'Use Dedicated Drive Account'}
+                </button>
+              </div>
+            </section>
+
             {/* Quick Summary Metrics — Logo Color Palette Cards */}
             <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-[#EFF7EF] border border-[#BBD9BC] rounded-2xl p-4">
@@ -958,21 +1127,52 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         automatically upload when connected to the internet.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={!isEffectivelyOnline || syncing || queuedItems.length === 0}
-                      onClick={syncPendingQueue}
-                      className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                      {syncing ? 'Uploading...' : 'Sync Now'}
-                    </button>
+                      <button
+                        type="button"
+                        disabled={
+                          !isEffectivelyOnline ||
+                          syncing ||
+                          queuedItems.length === 0 ||
+                          !driveConnected
+                        }
+                        onClick={syncPendingQueue}
+                        className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                        {syncing ? 'Uploading...' : 'Sync Now'}
+                      </button>
                   </div>
+
+                  {queuedItems.length > 0 && !driveConnected && isEffectivelyOnline && (
+                    <div className="p-3.5 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="text-xs text-[#784905]">
+                        <strong>Google Drive connection needed:</strong> Connect
+                        Google Drive to upload {queuedItems.length} queued photo
+                        {queuedItems.length === 1 ? '' : 's'} and save the file
+                        link in Firebase.
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <GoogleDriveButton
+                          label={connectingDrive ? 'Connecting...' : 'Connect Google Drive'}
+                          disabled={connectingDrive}
+                          onClick={() => void handleConnectDrive('current')}
+                        />
+                        <button
+                          type="button"
+                          disabled={connectingDrive}
+                          onClick={() => void handleConnectDrive('separate')}
+                          className="min-h-[40px] px-3 py-1.5 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap"
+                        >
+                          Dedicated Drive Account
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {queuedItems.length === 0 ? (
                     <div className="p-4 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] text-xs text-[#145318] flex items-center gap-2.5">
                       <CloudUpload className="w-4 h-4 text-[#166B1A] shrink-0" />
-                      All field activities are synchronized with the cloud database.
+                      All field activities are synchronized with Google Drive and Firebase.
                     </div>
                   ) : (
                     <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
@@ -1109,9 +1309,23 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                               </p>
                             )}
                           </div>
-                          <div className="flex items-center gap-2 text-xs font-mono text-[#166B1A] tabular-nums shrink-0">
-                            <MapPin className="w-3.5 h-3.5 text-[#0891C7]" />
-                            {act.latitude.toFixed(4)}, {act.longitude.toFixed(4)}
+                          <div className="flex items-center gap-3 shrink-0">
+                            {act.driveWebViewLink && (
+                              <a
+                                href={act.driveWebViewLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#CBDAC7] bg-white text-[11px] font-semibold text-[#145318] hover:bg-[#EFF7EF]"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Drive
+                              </a>
+                            )}
+                            <div className="flex items-center gap-1.5 text-xs font-mono text-[#166B1A] tabular-nums">
+                              <MapPin className="w-3.5 h-3.5 text-[#0891C7]" />
+                              {act.latitude.toFixed(4)}, {act.longitude.toFixed(4)}
+                            </div>
                           </div>
                         </button>
                       ))}

@@ -3,6 +3,7 @@ import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  reauthenticateWithPopup,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -49,6 +50,15 @@ import {
   WorkerProfile,
   WorkerStatus,
 } from '../types/fieldWork';
+import {
+  clearDriveAccessToken,
+  deleteDriveFileIfAccessible,
+  fetchDriveAccountEmail,
+  GOOGLE_DRIVE_SCOPES,
+  requestSeparateDriveAccountToken,
+  setDriveAccessToken,
+  uploadFieldPhotoToDrive,
+} from './googleDrive';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'ehmcentuna19@gmail.com';
 
@@ -236,6 +246,10 @@ export function updatePendingPlan(
   }
 }
 
+const FIRESTORE_DATABASE_ID =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  'ai-studio-cbc77495-f91d-4257-a459-e4411114b0b3';
+
 const app = initializeApp(firebaseConfig);
 export const db = (() => {
   try {
@@ -246,10 +260,10 @@ export const db = (() => {
           tabManager: persistentMultipleTabManager(),
         }),
       },
-      firebaseConfig.firestoreDatabaseId
+      FIRESTORE_DATABASE_ID
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    return getFirestore(app, FIRESTORE_DATABASE_ID);
   }
 })();
 export const auth = getAuth(app);
@@ -424,6 +438,21 @@ export const PENDING_PORTAL_STORAGE_KEY = 'oca_pending_portal_v1';
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+for (const scope of GOOGLE_DRIVE_SCOPES) {
+  googleProvider.addScope(scope);
+}
+
+function captureGoogleDriveCredential(
+  result: Awaited<ReturnType<typeof signInWithPopup>> | null
+): string | null {
+  if (!result) return null;
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (credential?.accessToken) {
+    setDriveAccessToken(credential.accessToken, result.user?.email || null);
+    return credential.accessToken;
+  }
+  return null;
+}
 
 export function formatFirebaseAuthError(err: unknown): string {
   const code =
@@ -466,7 +495,9 @@ export function formatFirebaseAuthError(err: unknown): string {
 }
 
 export async function signInWithGoogle() {
-  return signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  captureGoogleDriveCredential(result);
+  return result;
 }
 
 export async function signInWithGoogleRedirect(
@@ -496,6 +527,7 @@ export async function consumeGoogleRedirectResult(): Promise<{
 
   const result = await getRedirectResult(auth);
   if (result?.user) {
+    captureGoogleDriveCredential(result);
     try {
       sessionStorage.removeItem(PENDING_PORTAL_STORAGE_KEY);
     } catch {
@@ -507,10 +539,54 @@ export async function consumeGoogleRedirectResult(): Promise<{
 }
 
 export async function switchGoogleAccount() {
-  return signInWithPopup(auth, googleProvider);
+  const result = await signInWithPopup(auth, googleProvider);
+  captureGoogleDriveCredential(result);
+  return result;
+}
+
+export async function connectCurrentAccountDrive(): Promise<{
+  accessToken: string;
+  email: string | null;
+}> {
+  const currentUser = auth.currentUser;
+  const driveProvider = new GoogleAuthProvider();
+  for (const scope of GOOGLE_DRIVE_SCOPES) {
+    driveProvider.addScope(scope);
+  }
+  if (currentUser?.email) {
+    driveProvider.setCustomParameters({
+      login_hint: currentUser.email,
+      prompt: 'consent',
+    });
+  } else {
+    driveProvider.setCustomParameters({ prompt: 'select_account' });
+  }
+
+  const result = currentUser
+    ? await reauthenticateWithPopup(currentUser, driveProvider)
+    : await signInWithPopup(auth, driveProvider);
+  const accessToken = captureGoogleDriveCredential(result);
+  if (!accessToken) {
+    throw new Error(
+      'Google Drive permission was not granted. Please allow Google Drive access when prompted.'
+    );
+  }
+  const email =
+    (await fetchDriveAccountEmail(accessToken)) || result.user?.email || null;
+  return { accessToken, email };
+}
+
+export async function connectSeparateGoogleDriveAccount(): Promise<{
+  accessToken: string;
+  email: string | null;
+}> {
+  const clientId =
+    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+  return requestSeparateDriveAccountToken(clientId);
 }
 
 export async function signOutUser() {
+  clearDriveAccessToken();
   clearCachedSession();
   return signOut(auth);
 }
@@ -821,9 +897,11 @@ export async function registerWorkerProfile(input: {
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity
 ): Promise<void> {
-  const batch = writeBatch(db);
+  // Upload full-resolution GPS-stamped JPEG to Google Drive first;
+  // Firestore only stores the lightweight Google Drive file path & link.
+  const driveResult = await uploadFieldPhotoToDrive(activity);
+
   const activityRef = doc(db, 'field_activities', activity.id);
-  const photoRef = doc(db, 'activity_photos', activity.photoId);
   const cleanDepartment = activity.department?.trim().slice(0, 80);
 
   const activityPayload: Record<string, unknown> = {
@@ -842,6 +920,11 @@ export async function uploadFieldActivityWithPhoto(
     gpsSource: activity.gpsSource,
     photoId: activity.photoId,
     hasPhoto: true,
+    photoStorage: 'google_drive',
+    driveFileId: driveResult.driveFileId,
+    driveFilePath: driveResult.driveFilePath.slice(0, 300),
+    driveWebViewLink: driveResult.driveWebViewLink.slice(0, 500),
+    driveImageUrl: driveResult.driveImageUrl.slice(0, 500),
     verificationStatus: 'submitted',
     adminNotes: '',
     createdAt: serverTimestamp(),
@@ -851,22 +934,8 @@ export async function uploadFieldActivityWithPhoto(
     activityPayload.department = cleanDepartment;
   }
 
-  batch.set(activityRef, activityPayload);
-
-  batch.set(photoRef, {
-    id: activity.photoId,
-    activityId: activity.id,
-    workerId: activity.workerId,
-    barangay: activity.barangay.trim().slice(0, 60),
-    latitude: Number(activity.latitude.toFixed(6)),
-    longitude: Number(activity.longitude.toFixed(6)),
-    capturedAtIso: activity.capturedAtIso.slice(0, 40),
-    imageData: activity.imageData,
-    createdAt: serverTimestamp(),
-  });
-
   try {
-    await batch.commit();
+    await setDoc(activityRef, activityPayload);
   } catch (error) {
     handleFirestoreError(
       error,
@@ -1033,13 +1102,14 @@ export async function adminUpdateActivityVerification(
 
 export async function adminDeleteActivity(
   activityId: string,
-  photoId: string
+  photoId: string,
+  driveFileId?: string
 ): Promise<void> {
   const path = `field_activities/${activityId}`;
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'field_activities', activityId));
-    if (photoId && photoId !== 'none') {
+    if (photoId && photoId !== 'none' && !driveFileId) {
       batch.delete(doc(db, 'activity_photos', photoId));
     }
     appendAuditLogToBatch(
@@ -1047,9 +1117,15 @@ export async function adminDeleteActivity(
       'activity_deleted',
       'field_activities',
       activityId,
-      `Deleted field activity ${activityId} and linked photo ${photoId}`
+      driveFileId
+        ? `Deleted field activity ${activityId} (Google Drive photo ${driveFileId})`
+        : `Deleted field activity ${activityId} and linked photo ${photoId}`
     );
     await batch.commit();
+
+    if (driveFileId) {
+      await deleteDriveFileIfAccessible(driveFileId);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

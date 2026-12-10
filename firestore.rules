@@ -91,11 +91,18 @@ service cloud.firestore {
     }
 
     function activityMatchesPhoto(data, activityId) {
-      return !data.hasPhoto || (
-        existsAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)) &&
-        getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.activityId == activityId &&
-        getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.workerId == request.auth.uid
-      );
+      return !data.hasPhoto ||
+        (
+          'photoStorage' in data &&
+          data.photoStorage == 'google_drive' &&
+          'driveFileId' in data &&
+          'driveWebViewLink' in data
+        ) ||
+        (
+          existsAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)) &&
+          getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.activityId == activityId &&
+          getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.workerId == request.auth.uid
+        );
     }
 
     function photoBelongsToOffice(data, office) {
@@ -171,8 +178,9 @@ service cloud.firestore {
           'id', 'workerId', 'workerName', 'employeeId', 'department', 'barangay',
           'activityType', 'description', 'activityDate', 'timeLogged',
           'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
-          'photoId', 'hasPhoto', 'verificationStatus', 'adminNotes',
-          'createdAt', 'updatedAt'
+          'photoId', 'hasPhoto', 'photoStorage', 'driveFileId', 'driveFilePath',
+          'driveWebViewLink', 'driveImageUrl',
+          'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == activityId && isValidId(data.id) &&
         data.workerId is string && isValidId(data.workerId) &&
@@ -190,6 +198,12 @@ service cloud.firestore {
         data.gpsSource in ['gps', 'approximate'] &&
         data.photoId is string && isValidId(data.photoId) &&
         data.hasPhoto is bool &&
+        (!('photoStorage' in data) || data.photoStorage in ['google_drive', 'firestore']) &&
+        (!('driveFileId' in data) || (data.driveFileId is string && isValidId(data.driveFileId))) &&
+        (!('driveFilePath' in data) || (data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300)) &&
+        (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
+        (!('driveImageUrl' in data) || (data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
+        (!('photoStorage' in data) || data.photoStorage != 'google_drive' || ('driveFileId' in data && 'driveFilePath' in data && 'driveWebViewLink' in data && 'driveImageUrl' in data)) &&
         data.verificationStatus in ['submitted', 'verified', 'flagged'] &&
         data.adminNotes is string && data.adminNotes.size() <= 500 &&
         data.createdAt is timestamp &&
