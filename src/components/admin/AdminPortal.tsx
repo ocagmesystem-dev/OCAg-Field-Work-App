@@ -21,6 +21,7 @@ import {
   ExternalLink,
   Eye,
   FileSpreadsheet,
+  HardDrive,
   LogOut,
   MapPin,
   Printer,
@@ -59,11 +60,13 @@ import {
   db,
   deleteFieldWorkPlan,
   signOutUser,
+  subscribeMainDriveStorageConfig,
   switchGoogleAccount,
 } from '../../lib/firebase';
 import {
   AdminRole,
   AdminUser,
+  DriveStorageConfig,
   FieldActivity,
   FieldWorkPlan,
   OfficeRecord,
@@ -80,10 +83,18 @@ import { FlaggedNotificationsBell } from '../shared/FlaggedNotificationsBell';
 import { PhotoInspectorModal } from '../shared/PhotoInspectorModal';
 import { PWAInstallButton } from '../shared/PWAInstallButton';
 import { MaasinPhotoMap } from './MaasinPhotoMap';
+import { MainDriveStoragePanel } from './MainDriveStoragePanel';
 import { OfficesManagementPanel } from './OfficesManagementPanel';
 import { ReportsAnalyticsPanel } from './ReportsAnalyticsPanel';
 
-type AdminSection = 'reports' | 'map' | 'workers' | 'offices' | 'plan' | 'calendar';
+type AdminSection =
+  | 'reports'
+  | 'map'
+  | 'workers'
+  | 'offices'
+  | 'storage'
+  | 'plan'
+  | 'calendar';
 
 interface AdminPortalProps {
   adminEmail: string;
@@ -107,6 +118,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [offices, setOffices] = useState<OfficeRecord[]>([]);
   const [activities, setActivities] = useState<FieldActivity[]>([]);
   const [plans, setPlans] = useState<FieldWorkPlan[]>([]);
+  const [driveStorageConfig, setDriveStorageConfig] =
+    useState<DriveStorageConfig | null>(null);
+  const [driveStorageLoaded, setDriveStorageLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Admin account selection & switching
@@ -170,11 +184,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   useEffect(() => {
     if (lockedOffice) {
       setFilterOffice(lockedOffice);
-      if (section === 'offices') {
+      if (section === 'offices' || section === 'storage') {
         setSection('reports');
       }
     }
   }, [lockedOffice, section]);
+
+  useEffect(() => {
+    const unsub = subscribeMainDriveStorageConfig(
+      (cfg) => {
+        setDriveStorageConfig(cfg);
+        setDriveStorageLoaded(true);
+      },
+      () => {
+        setDriveStorageLoaded(true);
+      }
+    );
+    return unsub;
+  }, []);
 
   // Real-time Firestore listeners (strictly office-scoped when Designated Office Admin)
   useEffect(() => {
@@ -941,7 +968,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         a.gpsSource,
         a.photoId,
         a.hasPhoto ? 'true' : 'false',
-        a.photoStorage || 'firestore',
+        a.photoStorage || 'google_drive',
         a.driveFilePath || '',
         a.driveWebViewLink || '',
         a.verificationStatus,
@@ -1093,6 +1120,28 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
+            {isMainAdmin && (
+              <button
+                type="button"
+                onClick={() => setSection('storage')}
+                className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-between gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
+                  section === 'storage'
+                    ? 'bg-[#166B1A] text-white border border-[#F0B418]/60 shadow-xs'
+                    : 'text-emerald-100/85 hover:bg-[#145318] hover:text-white'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <HardDrive className={`w-4 h-4 ${section === 'storage' ? 'text-[#F0B418]' : ''}`} />
+                  Drive Storage
+                </span>
+                {driveStorageLoaded && !driveStorageConfig && (
+                  <span className="px-1.5 py-0.5 rounded bg-[#F0B418] text-[#0F1F14] text-[10px] font-bold">
+                    Setup
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setSection('plan')}
@@ -1168,9 +1217,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     ? 'Worker Registration & Access'
                     : section === 'offices'
                       ? 'Offices & Designated Admins'
-                      : section === 'plan'
-                        ? 'Field Work Plan — Calendar of Activities'
-                        : 'Monthly Calendar & Field Work Activities'}
+                      : section === 'storage'
+                        ? 'Main Account Google Drive Storage'
+                        : section === 'plan'
+                          ? 'Field Work Plan — Calendar of Activities'
+                          : 'Monthly Calendar & Field Work Activities'}
             </span>
           </div>
 
@@ -1222,6 +1273,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             </div>
           )}
+
+          {isMainAdmin &&
+            driveStorageLoaded &&
+            !driveStorageConfig &&
+            section !== 'storage' && (
+              <div className="no-print rounded-2xl border border-[#E9CA79] bg-[#FEF9E7] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-[#784905]">
+                  <HardDrive className="w-4 h-4 text-[#925808] shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold">
+                      Set Up Main Account Google Drive Storage:
+                    </span>{' '}
+                    Initialize the central Google Drive folder under{' '}
+                    <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> so
+                    all field photos upload there and only links are stored in Firebase.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSection('storage')}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] whitespace-nowrap shrink-0"
+                >
+                  Configure Drive Folder
+                </button>
+              </div>
+            )}
 
           {/* Office Data Segregation Strip (Main Admin) or Locked Office Scope Banner (Designated Office Admin) */}
           {isMainAdmin ? (
@@ -2234,6 +2311,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 setFilterOffice(officeName);
                 setSection('reports');
               }}
+            />
+          )}
+
+          {/* SECTION 3C: MAIN ACCOUNT GOOGLE DRIVE STORAGE (MAIN ADMIN ONLY) */}
+          {isMainAdmin && section === 'storage' && (
+            <MainDriveStoragePanel
+              config={driveStorageConfig}
+              workers={workers}
+              totalActivitiesCount={activities.length}
             />
           )}
 

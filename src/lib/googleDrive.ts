@@ -1,12 +1,17 @@
-import { QueuedFieldActivity } from '../types/fieldWork';
+import {
+  DriveFolderSharingMode,
+  DriveStorageConfig,
+  QueuedFieldActivity,
+} from '../types/fieldWork';
 
 export const GOOGLE_DRIVE_SCOPES = [
-  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive',
 ] as const;
 
 export const GOOGLE_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
 export interface DriveUploadResult {
+  driveFolderId: string;
   driveFileId: string;
   driveFilePath: string;
   driveWebViewLink: string;
@@ -15,17 +20,25 @@ export interface DriveUploadResult {
 
 export class DriveAuthRequiredError extends Error {
   constructor(
-    message = 'Connect your Google Drive account to upload field photos to Google Drive.'
+    message = 'Connect Google Drive to upload field photos to the main account Google Drive folder.'
   ) {
     super(message);
     this.name = 'DriveAuthRequiredError';
   }
 }
 
+export class MainDriveNotConfiguredError extends Error {
+  constructor(
+    message = 'Main Account Google Drive photo storage has not been configured yet. Ask the Main Administrator to initialize the central Google Drive folder in Admin Portal → Drive Storage.'
+  ) {
+    super(message);
+    this.name = 'MainDriveNotConfiguredError';
+  }
+}
+
 // Strictly in-memory OAuth access token cache (never persisted to localStorage or sessionStorage)
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveEmail: string | null = null;
-const cachedFolderIds = new Map<string, string>();
 const driveListeners = new Set<() => void>();
 
 function notifyDriveListeners(): void {
@@ -69,7 +82,6 @@ export function setDriveAccessToken(
 export function clearDriveAccessToken(): void {
   cachedDriveAccessToken = null;
   cachedDriveEmail = null;
-  cachedFolderIds.clear();
   notifyDriveListeners();
 }
 
@@ -107,7 +119,10 @@ interface GisTokenResponse {
 }
 
 interface GisTokenClient {
-  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+  requestAccessToken: (overrideConfig?: {
+    prompt?: string;
+    hint?: string;
+  }) => void;
 }
 
 interface GoogleIdentityWindow extends Window {
@@ -118,6 +133,7 @@ interface GoogleIdentityWindow extends Window {
           client_id: string;
           scope: string;
           prompt?: string;
+          hint?: string;
           callback: (response: GisTokenResponse) => void;
           error_callback?: (error: { type?: string; message?: string }) => void;
         }) => GisTokenClient;
@@ -167,7 +183,8 @@ function loadGoogleIdentityScript(): Promise<void> {
 }
 
 export async function requestSeparateDriveAccountToken(
-  oAuthClientId: string
+  oAuthClientId: string,
+  loginHint?: string
 ): Promise<{ accessToken: string; email: string | null }> {
   if (!oAuthClientId) {
     throw new Error('Google Drive client configuration is missing.');
@@ -179,11 +196,13 @@ export async function requestSeparateDriveAccountToken(
     throw new Error('Google account selector is not available in this browser.');
   }
 
+  const cleanHint = loginHint?.trim() || undefined;
   const accessToken = await new Promise<string>((resolve, reject) => {
     const client = initTokenClient({
       client_id: oAuthClientId,
       scope: GOOGLE_DRIVE_SCOPES.join(' '),
       prompt: 'select_account',
+      ...(cleanHint ? { hint: cleanHint } : {}),
       callback: (resp) => {
         if (resp.error || !resp.access_token) {
           reject(
@@ -208,12 +227,32 @@ export async function requestSeparateDriveAccountToken(
         );
       },
     });
-    client.requestAccessToken({ prompt: 'select_account' });
+    client.requestAccessToken({
+      prompt: 'select_account',
+      ...(cleanHint ? { hint: cleanHint } : {}),
+    });
   });
 
-  setDriveAccessToken(accessToken, null);
+  setDriveAccessToken(accessToken, cleanHint || null);
   const email = await fetchDriveAccountEmail(accessToken);
   return { accessToken, email };
+}
+
+export function parseDriveFolderId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]{8,128})/);
+  if (urlMatch?.[1]) {
+    return urlMatch[1];
+  }
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{8,128})/);
+  if (idParamMatch?.[1]) {
+    return idParamMatch[1];
+  }
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
 }
 
 function sanitizeFileSegment(value: string): string {
@@ -243,96 +282,314 @@ function dataUrlToBlob(dataUrl: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
-async function getOrCreateOcaFolder(accessToken: string): Promise<string> {
-  const cacheKey = cachedDriveEmail || 'active';
-  const existingCached = cachedFolderIds.get(cacheKey);
-  if (existingCached) {
-    return existingCached;
-  }
-
-  const query = `name='${GOOGLE_DRIVE_FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
-  const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
-    query
-  )}&fields=files(id,name)&spaces=drive&pageSize=5`;
-
-  const searchRes = await fetch(searchUrl, {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  if (searchRes.status === 401) {
-    clearDriveAccessToken();
+export async function shareMainDriveFolderWithWorkers(
+  folderId: string,
+  workerEmails: string[]
+): Promise<{ shared: number; failed: number }> {
+  const accessToken = getDriveAccessToken();
+  if (!accessToken) {
     throw new DriveAuthRequiredError(
-      'Your Google Drive session expired. Please reconnect Google Drive and try again.'
+      'Connect the Main Account Google Drive before sharing folder access.'
     );
   }
 
-  if (!searchRes.ok) {
-    const errText = await searchRes.text().catch(() => '');
+  const uniqueEmails = Array.from(
+    new Set(
+      workerEmails
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.length >= 5 && e.includes('@'))
+    )
+  );
+
+  let shared = 0;
+  let failed = 0;
+
+  for (const emailAddress of uniqueEmails) {
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          folderId
+        )}/permissions?sendNotificationEmail=false&supportsAllDrives=true`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            role: 'writer',
+            type: 'user',
+            emailAddress,
+          }),
+        }
+      );
+      if (res.status === 401) {
+        clearDriveAccessToken();
+        throw new DriveAuthRequiredError(
+          'Your Google Drive session expired. Reconnect the Main Account Google Drive and try again.'
+        );
+      }
+      if (res.ok) {
+        shared += 1;
+      } else {
+        failed += 1;
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthRequiredError) {
+        throw err;
+      }
+      failed += 1;
+    }
+  }
+
+  return { shared, failed };
+}
+
+export async function setupMainAccountDriveFolder(options: {
+  expectedMainEmail: string;
+  folderName?: string;
+  existingFolderIdOrUrl?: string;
+  sharingMode: DriveFolderSharingMode;
+  approvedWorkerEmails?: string[];
+}): Promise<{
+  ownerEmail: string;
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  sharedCount: number;
+  failedShareCount: number;
+}> {
+  const accessToken = getDriveAccessToken();
+  if (!accessToken) {
+    throw new DriveAuthRequiredError(
+      `Connect the Main Account Google Drive (${options.expectedMainEmail}) first.`
+    );
+  }
+
+  const activeEmail = (
+    (await fetchDriveAccountEmail(accessToken)) ||
+    getConnectedDriveEmail() ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const expectedEmail = options.expectedMainEmail.trim().toLowerCase();
+
+  if (!activeEmail) {
+    throw new DriveAuthRequiredError(
+      `Unable to verify the connected Google Drive account. Please reconnect using ${options.expectedMainEmail}.`
+    );
+  }
+
+  if (activeEmail !== expectedEmail) {
     throw new Error(
-      `Google Drive folder lookup failed (${searchRes.status})${
-        errText ? `: ${errText.slice(0, 120)}` : ''
-      }`
+      `Connected Google Drive account is ${activeEmail}, but central storage must use the Main Account (${options.expectedMainEmail}). Click "Connect Main Account Google Drive" and choose ${options.expectedMainEmail}.`
     );
   }
 
-  const searchJson = (await searchRes.json()) as {
-    files?: Array<{ id?: string; name?: string }>;
+  const desiredName = (options.folderName || GOOGLE_DRIVE_FOLDER_NAME)
+    .trim()
+    .slice(0, 150) || GOOGLE_DRIVE_FOLDER_NAME;
+
+  let folderId = '';
+  let resolvedFolderName = desiredName;
+
+  if (options.existingFolderIdOrUrl?.trim()) {
+    const parsedId = parseDriveFolderId(options.existingFolderIdOrUrl);
+    if (!parsedId) {
+      throw new Error(
+        'Enter a valid Google Drive folder URL (https://drive.google.com/drive/folders/...) or folder ID.'
+      );
+    }
+
+    const inspectRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        parsedId
+      )}?fields=id,name,mimeType,trashed,owners(emailAddress)&supportsAllDrives=true`,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      }
+    );
+
+    if (inspectRes.status === 401) {
+      clearDriveAccessToken();
+      throw new DriveAuthRequiredError(
+        'Your Google Drive session expired. Please reconnect the Main Account Google Drive.'
+      );
+    }
+    if (!inspectRes.ok) {
+      throw new Error(
+        `Could not access that Google Drive folder (${inspectRes.status}). Make sure it exists in ${options.expectedMainEmail}'s Google Drive.`
+      );
+    }
+
+    const info = (await inspectRes.json()) as {
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      trashed?: boolean;
+      owners?: Array<{ emailAddress?: string }>;
+    };
+
+    if (!info.id || info.trashed || info.mimeType !== 'application/vnd.google-apps.folder') {
+      throw new Error('The provided Google Drive link is not an active folder.');
+    }
+
+    const ownedByMain = (info.owners || []).some(
+      (o) => (o.emailAddress || '').trim().toLowerCase() === expectedEmail
+    );
+    if (!ownedByMain) {
+      throw new Error(
+        `That folder is not owned by the Main Account (${options.expectedMainEmail}). Select a folder inside ${options.expectedMainEmail}'s Google Drive.`
+      );
+    }
+
+    folderId = info.id;
+    resolvedFolderName = (info.name || desiredName).slice(0, 150);
+  } else {
+    const escapedName = desiredName.replace(/'/g, "\\'");
+    const query = `name='${escapedName}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'me' in owners`;
+    const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+      query
+    )}&fields=files(id,name)&spaces=drive&pageSize=5`;
+
+    const searchRes = await fetch(searchUrl, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+
+    if (searchRes.status === 401) {
+      clearDriveAccessToken();
+      throw new DriveAuthRequiredError(
+        'Your Google Drive session expired. Please reconnect the Main Account Google Drive.'
+      );
+    }
+    if (!searchRes.ok) {
+      const errText = await searchRes.text().catch(() => '');
+      throw new Error(
+        `Google Drive folder lookup failed (${searchRes.status})${
+          errText ? `: ${errText.slice(0, 120)}` : ''
+        }`
+      );
+    }
+
+    const searchJson = (await searchRes.json()) as {
+      files?: Array<{ id?: string; name?: string }>;
+    };
+
+    if (searchJson.files?.[0]?.id) {
+      folderId = searchJson.files[0].id;
+      resolvedFolderName = (searchJson.files[0].name || desiredName).slice(0, 150);
+    } else {
+      const createRes = await fetch(
+        'https://www.googleapis.com/drive/v3/files?fields=id,name',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: desiredName,
+            mimeType: 'application/vnd.google-apps.folder',
+            description: `Central Main Account (${options.expectedMainEmail}) field photo storage for Office of the City Agriculturist Fieldwork APP.`,
+          }),
+        }
+      );
+
+      if (createRes.status === 401) {
+        clearDriveAccessToken();
+        throw new DriveAuthRequiredError(
+          'Your Google Drive session expired. Please reconnect the Main Account Google Drive.'
+        );
+      }
+      if (!createRes.ok) {
+        const errText = await createRes.text().catch(() => '');
+        throw new Error(
+          `Could not create "${desiredName}" folder in ${options.expectedMainEmail}'s Google Drive (${createRes.status})${
+            errText ? `: ${errText.slice(0, 120)}` : ''
+          }`
+        );
+      }
+
+      const created = (await createRes.json()) as { id?: string; name?: string };
+      if (!created.id) {
+        throw new Error('Google Drive did not return a folder ID.');
+      }
+      folderId = created.id;
+      resolvedFolderName = (created.name || desiredName).slice(0, 150);
+    }
+  }
+
+  let sharedCount = 0;
+  let failedShareCount = 0;
+
+  if (options.sharingMode === 'anyone_writer') {
+    const permRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        folderId
+      )}/permissions?supportsAllDrives=true`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          role: 'writer',
+          type: 'anyone',
+        }),
+      }
+    );
+    if (!permRes.ok) {
+      const errText = await permRes.text().catch(() => '');
+      throw new Error(
+        `Folder created in ${options.expectedMainEmail}'s Drive, but sharing it for worker uploads failed (${permRes.status})${
+          errText ? `: ${errText.slice(0, 140)}` : ''
+        }. Try switching to "Approved Workers Only" mode or check your Google Workspace sharing settings.`
+      );
+    }
+  } else {
+    // Share specifically with approved worker emails (excluding main owner)
+    const workerEmails = (options.approvedWorkerEmails || []).filter(
+      (e) => e.trim().toLowerCase() !== expectedEmail
+    );
+    if (workerEmails.length > 0) {
+      const result = await shareMainDriveFolderWithWorkers(folderId, workerEmails);
+      sharedCount = result.shared;
+      failedShareCount = result.failed;
+    }
+  }
+
+  const folderUrl = `https://drive.google.com/drive/folders/${folderId}`;
+  return {
+    ownerEmail: activeEmail,
+    folderId,
+    folderName: resolvedFolderName,
+    folderUrl,
+    sharedCount,
+    failedShareCount,
   };
-  const foundId = searchJson.files?.[0]?.id;
-  if (foundId) {
-    cachedFolderIds.set(cacheKey, foundId);
-    return foundId;
-  }
-
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: GOOGLE_DRIVE_FOLDER_NAME,
-      mimeType: 'application/vnd.google-apps.folder',
-      description:
-        'Geotagged field activity photos for the Office of the City Agriculturist Fieldwork APP (Maasin City).',
-    }),
-  });
-
-  if (createRes.status === 401) {
-    clearDriveAccessToken();
-    throw new DriveAuthRequiredError(
-      'Your Google Drive session expired. Please reconnect Google Drive and try again.'
-    );
-  }
-
-  if (!createRes.ok) {
-    const errText = await createRes.text().catch(() => '');
-    throw new Error(
-      `Could not create "${GOOGLE_DRIVE_FOLDER_NAME}" folder in Google Drive (${createRes.status})${
-        errText ? `: ${errText.slice(0, 120)}` : ''
-      }`
-    );
-  }
-
-  const created = (await createRes.json()) as { id?: string };
-  if (!created.id) {
-    throw new Error('Google Drive did not return a folder ID.');
-  }
-  cachedFolderIds.set(cacheKey, created.id);
-  return created.id;
 }
 
 export async function uploadFieldPhotoToDrive(
-  activity: QueuedFieldActivity
+  activity: QueuedFieldActivity,
+  mainDriveConfig: DriveStorageConfig | null
 ): Promise<DriveUploadResult> {
   const accessToken = getDriveAccessToken();
   if (!accessToken) {
     throw new DriveAuthRequiredError();
   }
 
-  const folderId = await getOrCreateOcaFolder(accessToken);
+  if (!mainDriveConfig?.folderId) {
+    throw new MainDriveNotConfiguredError();
+  }
+
+  const folderId = mainDriveConfig.folderId;
+  const folderName = mainDriveConfig.folderName || GOOGLE_DRIVE_FOLDER_NAME;
   const barangaySlug = sanitizeFileSegment(activity.barangay);
   const timeSlug = activity.timeLogged.replace(/[^0-9]/g, '') || '0000';
   const fileName = `OCA_${barangaySlug}_${activity.activityDate}_${timeSlug}_${activity.id}.jpg`;
@@ -358,7 +615,7 @@ export async function uploadFieldPhotoToDrive(
   );
 
   const uploadRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink,webContentLink,thumbnailLink',
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,webContentLink,thumbnailLink',
     {
       method: 'POST',
       headers: {
@@ -373,6 +630,15 @@ export async function uploadFieldPhotoToDrive(
     clearDriveAccessToken();
     throw new DriveAuthRequiredError(
       'Your Google Drive session expired. Please reconnect Google Drive and try again.'
+    );
+  }
+
+  if (uploadRes.status === 403 || uploadRes.status === 404) {
+    const errText = await uploadRes.text().catch(() => '');
+    throw new Error(
+      `Unable to upload to the Main Account's Google Drive folder (${mainDriveConfig.ownerEmail} / "${folderName}"). Ask the Main Administrator to verify folder sharing in Admin Portal → Drive Storage or connect directly with ${mainDriveConfig.ownerEmail}.${
+        errText ? ` (${uploadRes.status})` : ''
+      }`
     );
   }
 
@@ -394,12 +660,12 @@ export async function uploadFieldPhotoToDrive(
     throw new Error('Google Drive upload completed without returning a file ID.');
   }
 
-  // Enable anyone-with-link read-only permission so designated Admins can inspect the photo
+  // Enable anyone-with-link read-only permission so Admins can inspect the photo via the link stored in Firebase
   try {
     await fetch(
       `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
         uploaded.id
-      )}/permissions`,
+      )}/permissions?supportsAllDrives=true`,
       {
         method: 'POST',
         headers: {
@@ -422,9 +688,10 @@ export async function uploadFieldPhotoToDrive(
       ? uploaded.webViewLink
       : `https://drive.google.com/file/d/${driveFileId}/view`;
   const driveImageUrl = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
-  const driveFilePath = `${GOOGLE_DRIVE_FOLDER_NAME}/${uploaded.name || fileName}`;
+  const driveFilePath = `${folderName}/${uploaded.name || fileName}`;
 
   return {
+    driveFolderId: folderId,
     driveFileId,
     driveFilePath,
     driveWebViewLink,
@@ -441,7 +708,9 @@ export async function deleteDriveFileIfAccessible(
   }
   try {
     const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+        driveFileId
+      )}?supportsAllDrives=true`,
       {
         method: 'DELETE',
         headers: {

@@ -1,11 +1,12 @@
 {
-  "projectId": "ninth-arbor-rg33w",
-  "appId": "1:552927916944:web:661e662a16f47b98b87915",
-  "apiKey": "AIzaSyD4BB7nIIs56A3aWhYv5adAj8wpf7cnJx4",
-  "authDomain": "ninth-arbor-rg33w.firebaseapp.com",
-  "storageBucket": "ninth-arbor-rg33w.firebasestorage.app",
-  "messagingSenderId": "552927916944",
-  "measurementId": "",
-  "oAuthClientId": "552927916944-go1q0rhjmcdhf84qgto6nqfab979r11m.apps.googleusercontent.com",
+  "projectId": "ocag-field-work-app",
+  "appId": "1:99757631647:web:608ac7bfba41481944daaa",
+  "apiKey": "AIzaSyBiR9oaokxTBU1OWI8waTyKm62ssIq4sxI",
+  "authDomain": "ocag-field-work-app.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "ocag-field-work-app.firebasestorage.app",
+  "messagingSenderId": "99757631647",
+  "measurementId": "G-VDQF3KT4M7",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }

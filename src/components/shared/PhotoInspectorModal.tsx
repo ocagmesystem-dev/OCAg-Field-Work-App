@@ -202,7 +202,7 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
                 <FolderOpen className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-emerald-950">
-                    Stored in Google Drive (Link Saved in Firebase)
+                    Stored in Main Account Google Drive (Link Saved in Firebase)
                   </div>
                   <div className="text-[11px] font-mono text-emerald-800 truncate">
                     {activity.driveFilePath || safeDriveViewLink}

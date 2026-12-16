@@ -21,6 +21,7 @@ import {
   getFirestore,
   initializeFirestore,
   limit,
+  onSnapshot,
   orderBy,
   persistentLocalCache,
   persistentMultipleTabManager,
@@ -41,6 +42,8 @@ import {
   AdminAccessContext,
   AdminRole,
   AdminUser,
+  DriveFolderSharingMode,
+  DriveStorageConfig,
   FieldActivity,
   FieldWorkPlan,
   OfficeRecord,
@@ -54,13 +57,17 @@ import {
   clearDriveAccessToken,
   deleteDriveFileIfAccessible,
   fetchDriveAccountEmail,
+  getConnectedDriveEmail,
+  getDriveAccessToken,
   GOOGLE_DRIVE_SCOPES,
+  MainDriveNotConfiguredError,
   requestSeparateDriveAccountToken,
   setDriveAccessToken,
+  setupMainAccountDriveFolder,
   uploadFieldPhotoToDrive,
 } from './googleDrive';
 
-export const BOOTSTRAP_ADMIN_EMAIL = 'ehmcentuna19@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
 
 const SESSION_CACHE_KEY = 'oca_cached_session_v1';
 const ACTIVITIES_CACHE_PREFIX = 'oca_cached_activities_v1_';
@@ -247,8 +254,7 @@ export function updatePendingPlan(
 }
 
 const FIRESTORE_DATABASE_ID =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  'ai-studio-cbc77495-f91d-4257-a459-e4411114b0b3';
+  firebaseConfig.firestoreDatabaseId || '(default)';
 
 const app = initializeApp(firebaseConfig);
 export const db = (() => {
@@ -576,13 +582,34 @@ export async function connectCurrentAccountDrive(): Promise<{
   return { accessToken, email };
 }
 
-export async function connectSeparateGoogleDriveAccount(): Promise<{
+export async function connectSeparateGoogleDriveAccount(
+  loginHint?: string
+): Promise<{
   accessToken: string;
   email: string | null;
 }> {
   const clientId =
     (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
-  return requestSeparateDriveAccountToken(clientId);
+  if (!clientId) {
+    throw new Error(
+      `To connect Google Drive, use the main "Connect Google Drive" button (or sign in directly as ${BOOTSTRAP_ADMIN_EMAIL}).`
+    );
+  }
+  return requestSeparateDriveAccountToken(clientId, loginHint);
+}
+
+export async function connectMainAccountDrive(): Promise<{
+  accessToken: string;
+  email: string | null;
+}> {
+  const currentUser = auth.currentUser;
+  if (
+    currentUser?.email &&
+    currentUser.email.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+  ) {
+    return connectCurrentAccountDrive();
+  }
+  return connectSeparateGoogleDriveAccount(BOOTSTRAP_ADMIN_EMAIL);
 }
 
 export async function signOutUser() {
@@ -894,12 +921,143 @@ export async function registerWorkerProfile(input: {
   }
 }
 
+const DRIVE_STORAGE_SETTING_REF = () => doc(db, 'app_settings', 'drive_storage');
+
+export async function fetchMainDriveStorageConfig(): Promise<DriveStorageConfig | null> {
+  const path = 'app_settings/drive_storage';
+  const docRef = DRIVE_STORAGE_SETTING_REF();
+  try {
+    const snap = await withTimeout(
+      getDoc(docRef),
+      7000,
+      'Main Drive storage settings lookup'
+    );
+    return snap.exists() ? (snap.data() as DriveStorageConfig) : null;
+  } catch (error) {
+    try {
+      const cached = await getDocFromCache(docRef);
+      if (cached.exists()) {
+        return cached.data() as DriveStorageConfig;
+      }
+    } catch {
+      // Ignore cache miss
+    }
+    const msg = error instanceof Error ? error.message.toLowerCase() : '';
+    if (
+      (typeof navigator !== 'undefined' && !navigator.onLine) ||
+      msg.includes('offline') ||
+      msg.includes('unavailable')
+    ) {
+      return null;
+    }
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export function subscribeMainDriveStorageConfig(
+  onUpdate: (config: DriveStorageConfig | null) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    DRIVE_STORAGE_SETTING_REF(),
+    (snap) => {
+      onUpdate(snap.exists() ? (snap.data() as DriveStorageConfig) : null);
+    },
+    (err) => {
+      if (onError) {
+        onError(err);
+      }
+    }
+  );
+}
+
+export async function adminSaveMainDriveStorageConfig(input: {
+  ownerEmail: string;
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  sharingMode: DriveFolderSharingMode;
+}): Promise<DriveStorageConfig> {
+  const path = 'app_settings/drive_storage';
+  const actorUid = auth.currentUser?.uid;
+  const actorEmail = auth.currentUser?.email?.trim().toLowerCase();
+  if (!actorUid || !actorEmail) {
+    throw new Error('Sign in as the Main Administrator to save Google Drive storage settings.');
+  }
+
+  const cleanOwnerEmail = input.ownerEmail.trim().toLowerCase().slice(0, 150);
+  const cleanFolderId = input.folderId.trim().slice(0, 128);
+  const cleanFolderName = input.folderName.trim().slice(0, 150);
+  const cleanFolderUrl = input.folderUrl.trim().slice(0, 500);
+
+  const payload = {
+    id: 'drive_storage' as const,
+    ownerEmail: cleanOwnerEmail,
+    folderId: cleanFolderId,
+    folderName: cleanFolderName,
+    folderUrl: cleanFolderUrl,
+    sharingMode: input.sharingMode,
+    updatedByUid: actorUid,
+    updatedByEmail: actorEmail.slice(0, 150),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(DRIVE_STORAGE_SETTING_REF(), payload);
+    appendAuditLogToBatch(
+      batch,
+      'drive_storage_configured',
+      'app_settings',
+      'drive_storage',
+      `Configured Main Account Google Drive central folder "${cleanFolderName}" (${cleanFolderId}) owned by ${cleanOwnerEmail} (sharing=${input.sharingMode})`
+    );
+    await batch.commit();
+    return payload;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 export async function uploadFieldActivityWithPhoto(
-  activity: QueuedFieldActivity
+  activity: QueuedFieldActivity,
+  preloadedDriveConfig?: DriveStorageConfig | null
 ): Promise<void> {
-  // Upload full-resolution GPS-stamped JPEG to Google Drive first;
-  // Firestore only stores the lightweight Google Drive file path & link.
-  const driveResult = await uploadFieldPhotoToDrive(activity);
+  // Always target the Main Account's central Google Drive folder;
+  // Firestore strictly stores ONLY the Google Drive photo link & metadata.
+  let mainDriveConfig =
+    preloadedDriveConfig !== undefined
+      ? preloadedDriveConfig
+      : await fetchMainDriveStorageConfig();
+
+  if (!mainDriveConfig?.folderId) {
+    const currentEmail = auth.currentUser?.email?.trim().toLowerCase() || '';
+    const connectedDriveEmail = (getConnectedDriveEmail() || '').trim().toLowerCase();
+    const isMainConnected =
+      Boolean(getDriveAccessToken()) &&
+      currentEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
+      (!connectedDriveEmail || connectedDriveEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase());
+
+    if (isMainConnected) {
+      const initialized = await setupMainAccountDriveFolder({
+        expectedMainEmail: BOOTSTRAP_ADMIN_EMAIL,
+        sharingMode: 'anyone_writer',
+      });
+      mainDriveConfig = await adminSaveMainDriveStorageConfig({
+        ownerEmail: initialized.ownerEmail,
+        folderId: initialized.folderId,
+        folderName: initialized.folderName,
+        folderUrl: initialized.folderUrl,
+        sharingMode: 'anyone_writer',
+      });
+    } else {
+      throw new MainDriveNotConfiguredError(
+        `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) has not been initialized yet. Ask the Main Administrator to set up the central folder in Admin Portal → Drive Storage.`
+      );
+    }
+  }
+
+  const driveResult = await uploadFieldPhotoToDrive(activity, mainDriveConfig);
 
   const activityRef = doc(db, 'field_activities', activity.id);
   const cleanDepartment = activity.department?.trim().slice(0, 80);
@@ -921,6 +1079,7 @@ export async function uploadFieldActivityWithPhoto(
     photoId: activity.photoId,
     hasPhoto: true,
     photoStorage: 'google_drive',
+    driveFolderId: driveResult.driveFolderId,
     driveFileId: driveResult.driveFileId,
     driveFilePath: driveResult.driveFilePath.slice(0, 300),
     driveWebViewLink: driveResult.driveWebViewLink.slice(0, 500),

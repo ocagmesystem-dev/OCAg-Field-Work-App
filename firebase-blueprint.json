@@ -243,7 +243,13 @@
         },
         "photoStorage": {
           "type": "string",
-          "enum": ["google_drive", "firestore"]
+          "enum": ["google_drive"]
+        },
+        "driveFolderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "driveFileId": {
           "type": "string",
@@ -301,6 +307,11 @@
         "gpsSource",
         "photoId",
         "hasPhoto",
+        "photoStorage",
+        "driveFileId",
+        "driveFilePath",
+        "driveWebViewLink",
+        "driveImageUrl",
         "verificationStatus",
         "adminNotes",
         "createdAt",
@@ -503,9 +514,78 @@
         "summary",
         "createdAt"
       ]
+    },
+    "DriveStorageConfig": {
+      "title": "DriveStorageConfig",
+      "description": "Central Main Account Google Drive folder configuration where all field photos are stored while only links are saved in Firebase.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 13,
+          "maxLength": 13,
+          "pattern": "^drive_storage$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 150
+        },
+        "folderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "folderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "folderUrl": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 500,
+          "pattern": "^https://drive\\.google\\.com/drive/folders/.*"
+        },
+        "sharingMode": {
+          "type": "string",
+          "enum": ["anyone_writer", "approved_workers"]
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 150
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerEmail",
+        "folderId",
+        "folderName",
+        "folderUrl",
+        "sharingMode",
+        "updatedByUid",
+        "updatedByEmail",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/app_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/DriveStorageConfig" },
+      "description": "Stores Main Account Google Drive central folder configuration (settingId = drive_storage)."
+    },
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Stores authorized main and designated office administrator UIDs."
@@ -520,11 +600,11 @@
     },
     "/field_activities/{activityId}": {
       "schema": { "$ref": "#/entities/FieldActivity" },
-      "description": "Stores geotagged field work activity logs across Maasin City's 70 barangays."
+      "description": "Stores geotagged field work activity logs with Google Drive photo links only (no binary photos in Firestore)."
     },
     "/activity_photos/{photoId}": {
       "schema": { "$ref": "#/entities/ActivityPhoto" },
-      "description": "Stores compressed GPS-watermarked photo evidence linked to field_activities."
+      "description": "Deprecated legacy photo collection; writes are permanently disabled so all photos live exclusively in Main Account Google Drive."
     },
     "/field_work_plans/{planId}": {
       "schema": { "$ref": "#/entities/FieldWorkPlan" },

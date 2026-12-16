@@ -2,7 +2,20 @@ export type WorkerStatus = 'pending' | 'approved' | 'suspended';
 export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
 export type GpsSource = 'gps' | 'approximate';
 export type AdminRole = 'main' | 'office_admin';
-export type PhotoStorageProvider = 'google_drive' | 'firestore';
+export type PhotoStorageProvider = 'google_drive';
+export type DriveFolderSharingMode = 'anyone_writer' | 'approved_workers';
+
+export interface DriveStorageConfig {
+  id: 'drive_storage';
+  ownerEmail: string;
+  folderId: string;
+  folderName: string;
+  folderUrl: string;
+  sharingMode: DriveFolderSharingMode;
+  updatedByUid: string;
+  updatedByEmail: string;
+  updatedAt?: unknown;
+}
 
 export interface AdminUser {
   uid: string;
@@ -65,6 +78,7 @@ export interface FieldActivity {
   photoId: string;
   hasPhoto: boolean;
   photoStorage?: PhotoStorageProvider;
+  driveFolderId?: string;
   driveFileId?: string;
   driveFilePath?: string;
   driveWebViewLink?: string;

@@ -27,7 +27,7 @@ interface IdentityLookupResponse {
 
 const PORT = Number(process.env.PORT) || 3000;
 const BOOTSTRAP_ADMIN_EMAIL = (
-  process.env.BOOTSTRAP_ADMIN_EMAIL || 'ehmcentuna19@gmail.com'
+  process.env.BOOTSTRAP_ADMIN_EMAIL || 'ocagmesystem@gmail.com'
 )
   .trim()
   .toLowerCase();

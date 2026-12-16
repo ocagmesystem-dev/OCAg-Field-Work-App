@@ -33,8 +33,9 @@ import { safeJpegDataUrl } from '../../lib/cameraGps';
 import { formatMonthTitle, formatYearMonth, getDaysInMonth } from '../../lib/dtrUtils';
 import {
   auth,
+  BOOTSTRAP_ADMIN_EMAIL,
   connectCurrentAccountDrive,
-  connectSeparateGoogleDriveAccount,
+  connectMainAccountDrive,
   createFieldWorkPlan,
   db,
   deleteFieldWorkPlan,
@@ -46,6 +47,7 @@ import {
   saveCachedWorkerActivities,
   saveCachedWorkerPlans,
   signOutUser,
+  subscribeMainDriveStorageConfig,
   updateFieldWorkPlan,
   updatePendingPlan,
   updatePendingPlanError,
@@ -56,6 +58,7 @@ import {
   getConnectedDriveEmail,
   getDriveAccessToken,
   GOOGLE_DRIVE_FOLDER_NAME,
+  MainDriveNotConfiguredError,
   subscribeDriveConnectionChange,
 } from '../../lib/googleDrive';
 import {
@@ -66,6 +69,7 @@ import {
 } from '../../lib/offlineQueue';
 import {
   AdminRole,
+  DriveStorageConfig,
   FieldActivity,
   FieldWorkPlan,
   PendingFieldWorkPlan,
@@ -107,9 +111,12 @@ interface WorkerPortalProps {
 
 const UPLOAD_TIMEOUT_MS = 20000;
 
-async function uploadWithTimeout(item: QueuedFieldActivity): Promise<void> {
+async function uploadWithTimeout(
+  item: QueuedFieldActivity,
+  mainDriveConfig?: DriveStorageConfig | null
+): Promise<void> {
   await Promise.race([
-    uploadFieldActivityWithPhoto(item),
+    uploadFieldActivityWithPhoto(item, mainDriveConfig),
     new Promise<never>((_, reject) =>
       setTimeout(
         () => reject(new Error('Network timeout — queued locally for auto-upload')),
@@ -159,6 +166,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   const [driveAccountEmail, setDriveAccountEmail] = useState<string | null>(() =>
     getConnectedDriveEmail()
   );
+  const [mainDriveConfig, setMainDriveConfig] =
+    useState<DriveStorageConfig | null>(null);
+  const [mainDriveConfigLoaded, setMainDriveConfigLoaded] = useState(false);
   const [connectingDrive, setConnectingDrive] = useState(false);
   const [driveError, setDriveError] = useState('');
 
@@ -203,20 +213,39 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     return subscribeDriveConnectionChange(syncDriveState);
   }, []);
 
-  const handleConnectDrive = async (mode: 'current' | 'separate') => {
+  useEffect(() => {
+    if (isOfflineSession || !auth.currentUser) {
+      setMainDriveConfigLoaded(true);
+      return;
+    }
+    const unsub = subscribeMainDriveStorageConfig(
+      (cfg) => {
+        setMainDriveConfig(cfg);
+        setMainDriveConfigLoaded(true);
+      },
+      () => {
+        setMainDriveConfigLoaded(true);
+      }
+    );
+    return unsub;
+  }, [uid, isOfflineSession]);
+
+  const handleConnectDrive = async (mode: 'current' | 'main') => {
     setConnectingDrive(true);
     setDriveError('');
     try {
       const result =
-        mode === 'separate'
-          ? await connectSeparateGoogleDriveAccount()
+        mode === 'main'
+          ? await connectMainAccountDrive()
           : await connectCurrentAccountDrive();
       setDriveConnected(true);
       setDriveAccountEmail(result.email);
+      const targetFolder = mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME;
+      const targetOwner = mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL;
       setSyncMessage(
         `Google Drive connected${
           result.email ? ` (${result.email})` : ''
-        }. Field photos will be saved to "${GOOGLE_DRIVE_FOLDER_NAME}" and only their links will be stored in Firebase.`
+        }. Photos will upload only to the Main Account's folder "${targetFolder}" (${targetOwner}), with only photo links stored in Firebase.`
       );
     } catch (err) {
       const msg =
@@ -224,10 +253,10 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
           ? err.message
           : 'Unable to connect Google Drive right now.';
       setDriveError(
-        mode === 'separate' &&
+        mode === 'main' &&
           (msg.toLowerCase().includes('origin') ||
             msg.toLowerCase().includes('popup'))
-          ? `${msg} Tip: You can also click Sign Out and sign in directly with your dedicated Google Drive account.`
+          ? `${msg} Tip: You can also sign in with your Google account or ask the Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) to verify central folder sharing.`
           : msg
       );
     } finally {
@@ -389,18 +418,26 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
           break;
         }
         try {
-          await uploadWithTimeout({
-            ...item,
-            workerName: workerProfile.fullName,
-            employeeId: workerProfile.employeeId,
-            department: workerProfile.department,
-          });
+          await uploadWithTimeout(
+            {
+              ...item,
+              workerName: workerProfile.fullName,
+              employeeId: workerProfile.employeeId,
+              department: workerProfile.department,
+            },
+            mainDriveConfig
+          );
           await removeQueuedActivity(item.id);
           uploadedCount++;
         } catch (err) {
           if (err instanceof DriveAuthRequiredError) {
             driveAuthBlocked = true;
             setDriveError(err.message);
+            break;
+          }
+          if (err instanceof MainDriveNotConfiguredError) {
+            setDriveError(err.message);
+            await updateQueuedActivityError(item.id, err.message);
             break;
           }
           const msg = err instanceof Error ? err.message : 'Upload failed';
@@ -472,7 +509,15 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       }
       setSyncMessage(`Synced ${parts.join(' and ')}.`);
     }
-  }, [isEffectivelyOnline, syncing, workerProfile, isAdminUser, uid, refreshQueue]);
+  }, [
+    isEffectivelyOnline,
+    syncing,
+    workerProfile,
+    isAdminUser,
+    uid,
+    refreshQueue,
+    mainDriveConfig,
+  ]);
 
   useEffect(() => {
     if (
@@ -486,6 +531,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     queuedItems.length,
     pendingPlans.length,
     driveConnected,
+    mainDriveConfig?.folderId,
     syncPendingQueue,
   ]);
 
@@ -509,14 +555,19 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
     if (canUploadNow) {
       try {
-        await uploadWithTimeout(item);
+        await uploadWithTimeout(item, mainDriveConfig);
         setSyncMessage(
-          'Field photo uploaded to Google Drive and link saved in Firebase.'
+          `Field photo uploaded to Main Account Google Drive (${
+            mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+          }) and link saved in Firebase.`
         );
         setActiveTab('activities');
         return;
       } catch (err) {
-        if (err instanceof DriveAuthRequiredError) {
+        if (
+          err instanceof DriveAuthRequiredError ||
+          err instanceof MainDriveNotConfiguredError
+        ) {
           setDriveError(err.message);
         }
         // Fall back immediately to offline queue if upload fails or times out
@@ -526,9 +577,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     await enqueueOfflineActivity(item);
     await refreshQueue();
     setSyncMessage(
-      isEffectivelyOnline && liveOnline && !getDriveAccessToken()
-        ? 'Saved to queue. Connect Google Drive to upload the photo to Google Drive and store its link in Firebase.'
-        : 'Saved to offline queue. It will automatically upload to Google Drive when connected.'
+      isEffectivelyOnline && liveOnline && !mainDriveConfig && mainDriveConfigLoaded
+        ? `Saved to queue. Ask Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) to set up the central Google Drive folder in Admin Portal → Drive Storage.`
+        : isEffectivelyOnline && liveOnline && !getDriveAccessToken()
+          ? `Saved to queue. Connect Google Drive to upload the photo to ${
+              mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+            }'s Google Drive and store its link in Firebase.`
+          : 'Saved to offline queue. It will automatically upload to the Main Account Google Drive when connected.'
     );
     setActiveTab('activities');
   };
@@ -936,43 +991,72 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               </div>
             </section>
 
-            {/* Google Drive Photo Storage Status Card */}
+            {/* Main Account Google Drive Photo Storage Status Card */}
             <section
               className={`rounded-2xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                driveConnected
+                driveConnected && mainDriveConfig
                   ? 'bg-[#EFF7EF] border-[#BBD9BC]'
                   : 'bg-[#FEF9E7] border-[#E9CA79]'
               }`}
             >
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2 text-xs font-bold text-[#0F1F14]">
-                  {driveConnected ? (
+                  {driveConnected && mainDriveConfig ? (
                     <CheckCircle2 className="w-4 h-4 text-[#166B1A] shrink-0" />
                   ) : (
                     <FolderOpen className="w-4 h-4 text-[#925808] shrink-0" />
                   )}
                   <span>
-                    {driveConnected
-                      ? 'Google Drive Photo Storage Connected'
-                      : 'Connect Google Drive for Field Photo Storage'}
+                    {!mainDriveConfig && mainDriveConfigLoaded
+                      ? 'Main Account Google Drive Folder Not Yet Configured'
+                      : driveConnected
+                        ? 'Connected to Main Account Google Drive Storage'
+                        : 'Connect Google Drive to Upload to Main Account Folder'}
                   </span>
                 </div>
                 <p className="text-xs text-slate-700 leading-relaxed">
-                  {driveConnected ? (
+                  {!mainDriveConfig && mainDriveConfigLoaded ? (
                     <>
-                      Uploading photos to{' '}
+                      All field photos are stored exclusively in the Main Account&apos;s
+                      Google Drive ({BOOTSTRAP_ADMIN_EMAIL}), with only photo links
+                      saved in Firebase.{' '}
+                      {isAdminUser ? (
+                        <>
+                          Open the Admin Portal → <strong>Drive Storage</strong> to
+                          initialize the central folder.
+                        </>
+                      ) : (
+                        <>
+                          Ask the Main Administrator ({BOOTSTRAP_ADMIN_EMAIL}) to
+                          initialize the central Drive folder. You can still log
+                          fieldwork offline in the meantime.
+                        </>
+                      )}
+                    </>
+                  ) : driveConnected ? (
+                    <>
+                      Signed in as{' '}
                       <span className="font-semibold">
                         {driveAccountEmail || email}
-                      </span>{' '}
-                      ({GOOGLE_DRIVE_FOLDER_NAME} folder). Firebase stores only
-                      the Google Drive link.
+                      </span>
+                      . Photos upload strictly into{' '}
+                      <span className="font-semibold">
+                        {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
+                      </span>
+                      &apos;s central folder (
+                      {mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME});
+                      Firebase stores only the Google Drive photo link.
                     </>
                   ) : (
                     <>
-                      Photos are stored in Google Drive ({GOOGLE_DRIVE_FOLDER_NAME})
-                      so Firebase only stores the file path link. Connect your
-                      Google Drive account or switch to your dedicated Drive
-                      storage account.
+                      Photos upload exclusively to{' '}
+                      <span className="font-semibold">
+                        {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
+                      </span>
+                      &apos;s Google Drive folder (
+                      {mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME}) so
+                      Firebase stores only the photo link. Connect Google Drive to
+                      enable instant uploads.
                     </>
                   )}
                 </p>
@@ -984,6 +1068,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!mainDriveConfig && mainDriveConfigLoaded && isAdminUser && (
+                  <button
+                    type="button"
+                    onClick={onOpenAdminPortal}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] whitespace-nowrap"
+                  >
+                    <Shield className="w-3.5 h-3.5 text-[#F0B418]" />
+                    Open Admin Storage Setup
+                  </button>
+                )}
                 {!driveConnected && (
                   <GoogleDriveButton
                     label={
@@ -993,17 +1087,17 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                     onClick={() => void handleConnectDrive('current')}
                   />
                 )}
-                <button
-                  type="button"
-                  disabled={connectingDrive || !isEffectivelyOnline}
-                  onClick={() => void handleConnectDrive('separate')}
-                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#166B1A]" />
-                  {driveConnected
-                    ? 'Use Different Drive Account'
-                    : 'Use Dedicated Drive Account'}
-                </button>
+                {email.trim().toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase() && (
+                  <button
+                    type="button"
+                    disabled={connectingDrive || !isEffectivelyOnline}
+                    onClick={() => void handleConnectDrive('main')}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-[#166B1A]" />
+                    Connect Main Account Drive
+                  </button>
+                )}
               </div>
             </section>
 
@@ -1148,8 +1242,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                       <div className="text-xs text-[#784905]">
                         <strong>Google Drive connection needed:</strong> Connect
                         Google Drive to upload {queuedItems.length} queued photo
-                        {queuedItems.length === 1 ? '' : 's'} and save the file
-                        link in Firebase.
+                        {queuedItems.length === 1 ? '' : 's'} into the Main
+                        Account&apos;s Google Drive ({mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL})
+                        and save only the link in Firebase.
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <GoogleDriveButton
@@ -1157,14 +1252,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                           disabled={connectingDrive}
                           onClick={() => void handleConnectDrive('current')}
                         />
-                        <button
-                          type="button"
-                          disabled={connectingDrive}
-                          onClick={() => void handleConnectDrive('separate')}
-                          className="min-h-[40px] px-3 py-1.5 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap"
-                        >
-                          Dedicated Drive Account
-                        </button>
+                        {email.trim().toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase() && (
+                          <button
+                            type="button"
+                            disabled={connectingDrive}
+                            onClick={() => void handleConnectDrive('main')}
+                            className="min-h-[40px] px-3 py-1.5 rounded-full border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap"
+                          >
+                            Main Account Drive
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1605,6 +1702,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
           worker={workerProfile}
           isOnline={isEffectivelyOnline}
           plans={combinedPlans}
+          mainDriveConfig={mainDriveConfig}
           onClose={() => setShowFieldWorkModal(false)}
           onSubmitActivity={handleSubmitFieldWork}
           onUpdatePlan={handleUpdatePlan}

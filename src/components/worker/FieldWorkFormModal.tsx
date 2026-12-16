@@ -36,8 +36,9 @@ import {
 } from '../../lib/cameraGps';
 import { formatPlanTimeRange } from '../../lib/dtrUtils';
 import {
+  BOOTSTRAP_ADMIN_EMAIL,
   connectCurrentAccountDrive,
-  connectSeparateGoogleDriveAccount,
+  connectMainAccountDrive,
 } from '../../lib/firebase';
 import {
   getConnectedDriveEmail,
@@ -46,6 +47,7 @@ import {
   subscribeDriveConnectionChange,
 } from '../../lib/googleDrive';
 import {
+  DriveStorageConfig,
   PendingFieldWorkPlan,
   QueuedFieldActivity,
   WorkerProfile,
@@ -57,6 +59,7 @@ interface FieldWorkFormModalProps {
   worker: WorkerProfile;
   isOnline: boolean;
   plans?: DisplayFieldWorkPlan[];
+  mainDriveConfig?: DriveStorageConfig | null;
   onClose: () => void;
   onSubmitActivity: (activity: QueuedFieldActivity) => Promise<void>;
   onUpdatePlan?: (
@@ -93,6 +96,7 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
   worker,
   isOnline,
   plans = [],
+  mainDriveConfig = null,
   onClose,
   onSubmitActivity,
   onUpdatePlan,
@@ -117,13 +121,13 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
     return subscribeDriveConnectionChange(syncDrive);
   }, []);
 
-  const handleConnectDriveInModal = async (mode: 'current' | 'separate') => {
+  const handleConnectDriveInModal = async (mode: 'current' | 'main') => {
     setConnectingDrive(true);
     setDriveConnectError('');
     try {
       const res =
-        mode === 'separate'
-          ? await connectSeparateGoogleDriveAccount()
+        mode === 'main'
+          ? await connectMainAccountDrive()
           : await connectCurrentAccountDrive();
       setDriveConnected(true);
       setDriveEmail(res.email);
@@ -1090,11 +1094,11 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
             )}
           </div>
 
-          {/* Google Drive Photo Storage Status */}
+          {/* Main Account Google Drive Photo Storage Status */}
           {isOnline && (
             <div
               className={`rounded-xl border p-3.5 text-xs space-y-2 ${
-                driveConnected
+                driveConnected && mainDriveConfig
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
                   : 'bg-amber-50 border-amber-200 text-amber-950'
               }`}
@@ -1103,14 +1107,18 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
                 <div className="space-y-0.5">
                   <div className="font-semibold flex items-center gap-1.5">
                     <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                    {driveConnected
-                      ? `Google Drive Ready (${driveEmail || 'Connected'})`
-                      : 'Google Drive Connection Needed for Instant Upload'}
+                    {!mainDriveConfig
+                      ? 'Main Account Google Drive Folder Setup Pending'
+                      : driveConnected
+                        ? `Main Account Google Drive Ready (${driveEmail || 'Connected'})`
+                        : 'Connect Google Drive for Instant Upload'}
                   </div>
                   <p className="text-[11px] opacity-90">
-                    {driveConnected
-                      ? `Photo uploads to "${GOOGLE_DRIVE_FOLDER_NAME}" in Google Drive; only the link is stored in Firebase.`
-                      : 'Connect Google Drive now so the photo uploads straight to Google Drive, or submit to queue locally.'}
+                    {!mainDriveConfig
+                      ? `Photos store only in ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive folder (links only in Firebase). Ask the Main Admin to initialize Drive Storage, or submit now to queue safely offline.`
+                      : driveConnected
+                        ? `Photo uploads directly to ${mainDriveConfig.ownerEmail}'s "${mainDriveConfig.folderName || GOOGLE_DRIVE_FOLDER_NAME}" folder; only the link is stored in Firebase.`
+                        : `Connect Google Drive to upload directly to ${mainDriveConfig.ownerEmail}'s "${mainDriveConfig.folderName || GOOGLE_DRIVE_FOLDER_NAME}" folder, or submit to queue locally.`}
                   </p>
                 </div>
               </div>
@@ -1121,14 +1129,17 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
                     disabled={connectingDrive}
                     onClick={() => void handleConnectDriveInModal('current')}
                   />
-                  <button
-                    type="button"
-                    disabled={connectingDrive}
-                    onClick={() => void handleConnectDriveInModal('separate')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-full border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60"
-                  >
-                    Use Dedicated Drive Account
-                  </button>
+                  {worker.email.trim().toLowerCase() !==
+                    BOOTSTRAP_ADMIN_EMAIL.toLowerCase() && (
+                    <button
+                      type="button"
+                      disabled={connectingDrive}
+                      onClick={() => void handleConnectDriveInModal('main')}
+                      className="min-h-[38px] px-3 py-1.5 rounded-full border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60"
+                    >
+                      Connect Main Account Drive
+                    </button>
+                  )}
                 </div>
               )}
               {driveConnectError && (

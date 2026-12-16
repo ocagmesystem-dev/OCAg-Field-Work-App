@@ -38,7 +38,7 @@ service cloud.firestore {
 
     function isMainAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'ehmcentuna19@gmail.com' ||
+        request.auth.token.email in ['ocagmesystem@gmail.com', 'ehmcentuna19@gmail.com'] ||
         (
           hasAdminDoc() && (
             !('role' in adminDoc()) ||
@@ -83,26 +83,14 @@ service cloud.firestore {
       );
     }
 
-    function photoMatchesActivity(data, photoId) {
-      return existsAfter(/databases/$(database)/documents/field_activities/$(data.activityId)) &&
-        getAfter(/databases/$(database)/documents/field_activities/$(data.activityId)).data.workerId == request.auth.uid &&
-        getAfter(/databases/$(database)/documents/field_activities/$(data.activityId)).data.photoId == photoId &&
-        getAfter(/databases/$(database)/documents/field_activities/$(data.activityId)).data.hasPhoto == true;
-    }
-
-    function activityMatchesPhoto(data, activityId) {
-      return !data.hasPhoto ||
-        (
-          'photoStorage' in data &&
-          data.photoStorage == 'google_drive' &&
-          'driveFileId' in data &&
-          'driveWebViewLink' in data
-        ) ||
-        (
-          existsAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)) &&
-          getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.activityId == activityId &&
-          getAfter(/databases/$(database)/documents/activity_photos/$(data.photoId)).data.workerId == request.auth.uid
-        );
+    function activityHasDriveLink(data) {
+      return data.hasPhoto == true &&
+        'photoStorage' in data &&
+        data.photoStorage == 'google_drive' &&
+        'driveFileId' in data &&
+        'driveFilePath' in data &&
+        'driveWebViewLink' in data &&
+        'driveImageUrl' in data;
     }
 
     function photoBelongsToOffice(data, office) {
@@ -166,20 +154,43 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidDriveStorageConfig(data, settingId) {
+      return settingId == 'drive_storage' &&
+        data.keys().hasAll([
+          'id', 'ownerEmail', 'folderId', 'folderName', 'folderUrl',
+          'sharingMode', 'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerEmail', 'folderId', 'folderName', 'folderUrl',
+          'sharingMode', 'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == 'drive_storage' &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 150 &&
+        data.folderId is string && isValidId(data.folderId) &&
+        data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 150 &&
+        data.folderUrl is string && data.folderUrl.size() >= 20 && data.folderUrl.size() <= 500 &&
+        data.folderUrl.matches('^https://drive\\.google\\.com/drive/folders/.*') &&
+        data.sharingMode in ['anyone_writer', 'approved_workers'] &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 150 &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidFieldActivity(data, activityId) {
       return data.keys().hasAll([
           'id', 'workerId', 'workerName', 'employeeId', 'barangay',
           'activityType', 'description', 'activityDate', 'timeLogged',
           'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
-          'photoId', 'hasPhoto', 'verificationStatus', 'adminNotes',
-          'createdAt', 'updatedAt'
+          'photoId', 'hasPhoto', 'photoStorage', 'driveFileId',
+          'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
+          'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
           'id', 'workerId', 'workerName', 'employeeId', 'department', 'barangay',
           'activityType', 'description', 'activityDate', 'timeLogged',
           'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
-          'photoId', 'hasPhoto', 'photoStorage', 'driveFileId', 'driveFilePath',
-          'driveWebViewLink', 'driveImageUrl',
+          'photoId', 'hasPhoto', 'photoStorage', 'driveFolderId',
+          'driveFileId', 'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
           'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == activityId && isValidId(data.id) &&
@@ -198,12 +209,12 @@ service cloud.firestore {
         data.gpsSource in ['gps', 'approximate'] &&
         data.photoId is string && isValidId(data.photoId) &&
         data.hasPhoto is bool &&
-        (!('photoStorage' in data) || data.photoStorage in ['google_drive', 'firestore']) &&
-        (!('driveFileId' in data) || (data.driveFileId is string && isValidId(data.driveFileId))) &&
-        (!('driveFilePath' in data) || (data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300)) &&
-        (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
-        (!('driveImageUrl' in data) || (data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
-        (!('photoStorage' in data) || data.photoStorage != 'google_drive' || ('driveFileId' in data && 'driveFilePath' in data && 'driveWebViewLink' in data && 'driveImageUrl' in data)) &&
+        data.photoStorage == 'google_drive' &&
+        (!('driveFolderId' in data) || (data.driveFolderId is string && isValidId(data.driveFolderId))) &&
+        data.driveFileId is string && isValidId(data.driveFileId) &&
+        data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300 &&
+        data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*') &&
+        data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*') &&
         data.verificationStatus in ['submitted', 'verified', 'flagged'] &&
         data.adminNotes is string && data.adminNotes.size() <= 500 &&
         data.createdAt is timestamp &&
@@ -280,6 +291,26 @@ service cloud.firestore {
       allow get: if isSignedIn();
     }
 
+    // App Settings (Main Account Google Drive central photo folder configuration)
+    match /app_settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId) && settingId == 'drive_storage';
+      allow list: if false;
+      allow create: if isMainAdmin() && isValidId(settingId) &&
+        isValidDriveStorageConfig(incoming(), settingId) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isMainAdmin() && isValidId(settingId) &&
+        isValidDriveStorageConfig(incoming(), settingId) &&
+        incoming().id == existing().id &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerEmail', 'folderId', 'folderName', 'folderUrl',
+          'sharingMode', 'updatedByUid', 'updatedByEmail', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     // Offices collection (Main Admin configures Offices and their Designated Office Admin)
     match /offices/{officeId} {
       allow get: if isSignedIn() && isValidId(officeId) && (
@@ -346,7 +377,7 @@ service cloud.firestore {
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'assignedOffice', 'officeId']);
 
       allow delete: if isMainAdmin() && isValidId(adminId) &&
-        existing().email != 'ehmcentuna19@gmail.com';
+        !(existing().email in ['ocagmesystem@gmail.com', 'ehmcentuna19@gmail.com']);
     }
 
     // Workers collection (PII isolated to owner, their Office Admin, or Main Admin)
@@ -452,7 +483,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (isMainAdmin() || isOfficeAdmin() || isApprovedWorker()) &&
         identityMatches(incoming()) &&
-        activityMatchesPhoto(incoming(), activityId);
+        activityHasDriveLink(incoming());
 
       allow update: if isVerifiedUser() && isValidId(activityId) &&
         isValidFieldActivity(incoming(), activityId) &&
@@ -493,22 +524,16 @@ service cloud.firestore {
       ) && isValidId(activityId);
     }
 
-    // Activity Photos collection (immutable GPS-stamped JPEG evidence, office-scoped for Office Admins)
+    // Deprecated Activity Photos collection — photo binaries are NEVER stored in Firebase;
+    // all photos live exclusively in the Main Account's Google Drive and only links are stored in Firestore.
     match /activity_photos/{photoId} {
       allow get: if isSignedIn() && isValidId(photoId) && (
         existing().workerId == request.auth.uid ||
         isMainAdmin() ||
         (isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
       );
-      allow list: if isMainAdmin() || (isSignedIn() && existing().workerId == request.auth.uid);
-
-      allow create: if isVerifiedUser() && isValidId(photoId) &&
-        isValidActivityPhoto(incoming(), photoId) &&
-        incoming().workerId == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        (isMainAdmin() || isOfficeAdmin() || isApprovedWorker()) &&
-        photoMatchesActivity(incoming(), photoId);
-
+      allow list: if isMainAdmin();
+      allow create: if false;
       allow update: if false;
       allow delete: if (
         isMainAdmin() ||
