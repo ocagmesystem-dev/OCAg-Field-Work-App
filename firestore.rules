@@ -103,6 +103,15 @@ service cloud.firestore {
       );
     }
 
+    function activityHasPendingDrivePhoto(data) {
+      return data.hasPhoto == false &&
+        'photoStorage' in data &&
+        data.photoStorage == 'pending_drive' &&
+        !('driveFileId' in data) &&
+        !('driveWebViewLink' in data) &&
+        !('driveImageUrl' in data);
+    }
+
     function activityHasDriveLink(data) {
       return data.hasPhoto == true &&
         'photoStorage' in data &&
@@ -202,8 +211,7 @@ service cloud.firestore {
           'id', 'workerId', 'workerName', 'employeeId', 'barangay',
           'activityType', 'description', 'activityDate', 'timeLogged',
           'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
-          'photoId', 'hasPhoto', 'photoStorage', 'driveFileId',
-          'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
+          'photoId', 'hasPhoto', 'photoStorage',
           'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
@@ -230,12 +238,13 @@ service cloud.firestore {
         data.gpsSource in ['gps', 'approximate'] &&
         data.photoId is string && isValidId(data.photoId) &&
         data.hasPhoto is bool &&
-        data.photoStorage == 'google_drive' &&
+        data.photoStorage in ['pending_drive', 'google_drive'] &&
         (!('driveFolderId' in data) || (data.driveFolderId is string && isValidId(data.driveFolderId))) &&
-        data.driveFileId is string && isValidId(data.driveFileId) &&
-        data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300 &&
-        data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*') &&
-        data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*') &&
+        (!('driveFileId' in data) || (data.driveFileId is string && isValidId(data.driveFileId))) &&
+        (!('driveFilePath' in data) || (data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300)) &&
+        (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
+        (!('driveImageUrl' in data) || (data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
+        (activityHasPendingDrivePhoto(data) || activityHasDriveLink(data)) &&
         data.verificationStatus in ['submitted', 'verified', 'flagged'] &&
         data.adminNotes is string && data.adminNotes.size() <= 500 &&
         data.createdAt is timestamp &&
@@ -534,7 +543,7 @@ service cloud.firestore {
         isValidFieldActivity(incoming(), activityId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        activityHasDriveLink(incoming()) &&
+        (activityHasPendingDrivePhoto(incoming()) || activityHasDriveLink(incoming())) &&
         (
           isMainAdmin() ||
           (
@@ -559,12 +568,38 @@ service cloud.firestore {
             ])
           ) ||
           (
+            isMainAdmin() &&
+            existing().photoStorage == 'pending_drive' &&
+            incoming().photoStorage == 'google_drive' &&
+            activityHasDriveLink(incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasPhoto', 'photoStorage', 'driveFolderId',
+              'driveFileId', 'driveFilePath', 'driveWebViewLink',
+              'driveImageUrl', 'updatedAt'
+            ])
+          ) ||
+          (
             isOfficeAdmin() &&
             incoming().workerId == existing().workerId &&
             existing().department == myAdminOffice() &&
             incoming().department == existing().department &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'verificationStatus', 'adminNotes', 'updatedAt'
+            ])
+          ) ||
+          (
+            (isOfficeAdmin() || isApprovedWorker()) &&
+            incoming().workerId == existing().workerId &&
+            existing().workerId == request.auth.uid &&
+            existing().photoStorage == 'pending_drive' &&
+            incoming().photoStorage == 'google_drive' &&
+            activityHasDriveLink(incoming()) &&
+            incoming().verificationStatus == existing().verificationStatus &&
+            incoming().adminNotes == existing().adminNotes &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasPhoto', 'photoStorage', 'driveFolderId',
+              'driveFileId', 'driveFilePath', 'driveWebViewLink',
+              'driveImageUrl', 'updatedAt'
             ])
           ) ||
           (

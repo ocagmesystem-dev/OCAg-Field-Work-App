@@ -45,10 +45,14 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   const isDriveStored =
     Boolean(activity.driveFileId || activity.driveWebViewLink) ||
     activity.photoStorage === 'google_drive';
+  const isPendingDriveUpload =
+    !offlineImageData &&
+    !isDriveStored &&
+    activity.photoStorage === 'pending_drive';
 
   const [photo, setPhoto] = useState<ActivityPhoto | null>(null);
   const [loading, setLoading] = useState(
-    !offlineImageData && !isDriveStored
+    !offlineImageData && !isDriveStored && !isPendingDriveUpload
   );
   const [driveCandidateIdx, setDriveCandidateIdx] = useState(0);
   const [useDrivePreviewFrame, setUseDrivePreviewFrame] = useState(false);
@@ -63,7 +67,7 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
 
   useEffect(() => {
     let active = true;
-    if (offlineImageData || isDriveStored) {
+    if (offlineImageData || isDriveStored || isPendingDriveUpload) {
       setLoading(false);
       return;
     }
@@ -88,7 +92,7 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
     return () => {
       active = false;
     };
-  }, [activity.photoId, offlineImageData, isDriveStored]);
+  }, [activity.photoId, offlineImageData, isDriveStored, isPendingDriveUpload]);
 
   const localOrLegacySrc = safeJpegDataUrl(offlineImageData || photo?.imageData);
   const activeDriveImgSrc =
@@ -179,8 +183,12 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
                 className="w-full max-h-[400px] object-contain"
               />
             ) : (
-              <div className="text-center py-12 px-4 text-slate-400 text-sm space-y-2">
-                <p>{errorMsg || 'No photo attached to this record.'}</p>
+              <div className="text-center py-12 px-4 text-slate-300 text-sm space-y-2">
+                <p>
+                  {isPendingDriveUpload
+                    ? 'Record saved in Field Activities. Photo is queued on the worker device and pending upload to their Google Drive folder.'
+                    : errorMsg || 'No photo attached to this record.'}
+                </p>
                 {safeDriveViewLink && (
                   <a
                     href={safeDriveViewLink}

@@ -1260,18 +1260,223 @@ export async function adminSaveMainDriveStorageConfig(input: {
   }
 }
 
+export interface FieldActivityUploadOutcome {
+  recordSaved: boolean;
+  photoUploaded: boolean;
+}
+
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity,
-  preloadedDriveConfig?: DriveStorageConfig | null
-): Promise<void> {
-  // Always target the Main Account's central Google Drive folder;
-  // Firestore strictly stores ONLY the Google Drive photo link & metadata.
+  preloadedDriveConfig?: DriveStorageConfig | null,
+  options?: { skipDriveUpload?: boolean }
+): Promise<FieldActivityUploadOutcome> {
+  const liveUser = auth.currentUser;
+  if (!liveUser) {
+    throw new Error('Sign in to your account before saving field activities.');
+  }
+  const liveUid = liveUser.uid;
+  const activityRef = doc(db, 'field_activities', activity.id);
+
+  // Fetch live worker profile from Firestore so workerName, employeeId, and department
+  // match firestore.rules identityMatches() verbatim (avoiding stale mobile cache or trim drift).
+  let liveWorker: WorkerProfile | null = null;
+  try {
+    const workerSnap = await withTimeout(
+      getDoc(doc(db, 'workers', liveUid)),
+      7000,
+      'Worker profile lookup'
+    );
+    if (workerSnap.exists()) {
+      liveWorker = workerSnap.data() as WorkerProfile;
+    }
+  } catch {
+    // Fall back to passed activity fields if offline/transient error
+  }
+
+  const effectiveWorkerName = (
+    liveWorker?.fullName && liveWorker.fullName.length >= 2
+      ? liveWorker.fullName
+      : activity.workerName.trim()
+  ).slice(0, 100);
+  const effectiveEmployeeId = (
+    liveWorker?.employeeId && liveWorker.employeeId.length >= 2
+      ? liveWorker.employeeId
+      : activity.employeeId.trim()
+  ).slice(0, 40);
+  const effectiveDepartment = liveWorker
+    ? liveWorker.department
+    : activity.department?.trim().slice(0, 80);
+
+  const safeBarangay = (activity.barangay.trim() || 'Maasin City').slice(0, 60);
+  const safeActivityType = (activity.activityType.trim() || 'Field Activity').slice(
+    0,
+    60
+  );
+  const safeDescription = (activity.description.trim() || safeActivityType).slice(
+    0,
+    1000
+  );
+  const safeActivityDate = /^\d{4}-\d{2}-\d{2}$/.test(activity.activityDate)
+    ? activity.activityDate
+    : new Date().toISOString().slice(0, 10);
+  const safeTimeLogged = /^\d{2}:\d{2}$/.test(activity.timeLogged)
+    ? activity.timeLogged
+    : '00:00';
+  const safeLat = Number.isFinite(activity.latitude)
+    ? Math.max(-90, Math.min(90, Number(activity.latitude.toFixed(6))))
+    : 0;
+  const safeLng = Number.isFinite(activity.longitude)
+    ? Math.max(-180, Math.min(180, Number(activity.longitude.toFixed(6))))
+    : 0;
+  const safeAccuracy = Number.isFinite(activity.gpsAccuracy)
+    ? Math.max(0, Math.min(50000, Math.round(activity.gpsAccuracy)))
+    : 0;
+
+  // PHASE 1: Confirm or create field_activities/{id} on the Firestore SERVER FIRST.
+  // NEVER trigger Google Drive upload if the activity record is not safely written in Firestore!
+  let existingActivity: Partial<FieldActivity> | null = null;
+  try {
+    const serverSnap = await withTimeout(
+      getDocFromServer(activityRef),
+      10000,
+      'Field activity lookup'
+    );
+    if (serverSnap.exists()) {
+      existingActivity = serverSnap.data() as FieldActivity;
+    }
+  } catch (lookupErr) {
+    const lookupCode =
+      typeof lookupErr === 'object' && lookupErr !== null && 'code' in lookupErr
+        ? String((lookupErr as { code?: unknown }).code || '').toLowerCase()
+        : '';
+    // Only proceed to setDoc if lookup returned permission-denied (non-existent doc under
+    // `resource != null` rule) or not-found. If offline/unavailable, abort before touching Drive.
+    if (
+      lookupCode.includes('unavailable') ||
+      lookupCode.includes('deadline-exceeded') ||
+      (lookupErr instanceof Error && lookupErr.message.toLowerCase().includes('timed out'))
+    ) {
+      throw new Error(
+        'Cannot reach Firestore to save this activity record yet. Photo upload to Google Drive was skipped.'
+      );
+    }
+  }
+
+  if (existingActivity) {
+    if (existingActivity.workerId && existingActivity.workerId !== liveUid) {
+      throw new Error(
+        'This activity ID belongs to a different user. Photo upload to Google Drive was skipped.'
+      );
+    }
+    // Idempotency: if record AND Google Drive photo link are already saved, we are completely done.
+    if (
+      existingActivity.photoStorage === 'google_drive' &&
+      Boolean(existingActivity.driveFileId)
+    ) {
+      return { recordSaved: true, photoUploaded: true };
+    }
+  } else {
+    const pendingPayload: Record<string, unknown> = {
+      id: activity.id,
+      workerId: liveUid,
+      workerName: effectiveWorkerName,
+      employeeId: effectiveEmployeeId,
+      barangay: safeBarangay,
+      activityType: safeActivityType,
+      description: safeDescription,
+      activityDate: safeActivityDate,
+      timeLogged: safeTimeLogged,
+      latitude: safeLat,
+      longitude: safeLng,
+      gpsAccuracy: safeAccuracy,
+      gpsSource: activity.gpsSource === 'gps' ? 'gps' : 'approximate',
+      photoId: activity.photoId,
+      hasPhoto: false,
+      photoStorage: 'pending_drive',
+      verificationStatus: 'submitted',
+      adminNotes: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (
+      effectiveDepartment &&
+      effectiveDepartment.length >= 2 &&
+      effectiveDepartment.length <= 80
+    ) {
+      pendingPayload.department = effectiveDepartment;
+    }
+
+    try {
+      await withTimeout(
+        setDoc(activityRef, pendingPayload),
+        12000,
+        'Saving field activity record'
+      );
+      // Confirm the document is genuinely committed on the Firestore server (not only local cache)
+      // before allowing any Google Drive upload to run.
+      const verifySnap = await withTimeout(
+        getDocFromServer(activityRef),
+        10000,
+        'Verifying field activity record'
+      );
+      if (!verifySnap.exists()) {
+        throw new Error(
+          'Field activity record was not confirmed in Firestore. Photo upload to Google Drive was skipped.'
+        );
+      }
+    } catch (error) {
+      const errCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '').toLowerCase()
+          : '';
+      const errMsg = error instanceof Error ? error.message.toLowerCase() : '';
+      const isPermissionDenied =
+        errCode.includes('permission-denied') ||
+        errMsg.includes('missing or insufficient permissions');
+
+      if (isPermissionDenied) {
+        const diagParts: string[] = [];
+        if (!liveUser.emailVerified) diagParts.push('email not verified');
+        if (!liveWorker) {
+          diagParts.push(`no workers/${liveUid} profile in ${FIRESTORE_DATABASE_ID}`);
+        } else {
+          if (liveWorker.status !== 'approved') {
+            diagParts.push(
+              `worker status is "${liveWorker.status}" (must be "approved")`
+            );
+          }
+          if (liveWorker.fullName.length < 2) diagParts.push('fullName too short');
+          if (liveWorker.employeeId.length < 2) diagParts.push('employeeId too short');
+          if (liveWorker.department && liveWorker.department.length < 2) {
+            diagParts.push('department invalid');
+          }
+        }
+        if (diagParts.length > 0) {
+          throw new Error(
+            `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
+          );
+        }
+      }
+      handleFirestoreError(
+        error,
+        OperationType.WRITE,
+        `field_activities/${activity.id}`
+      );
+    }
+  }
+
+  // Record is now safely saved in Firestore! If Drive isn't ready yet, stop here and keep photo queued.
+  if (options?.skipDriveUpload) {
+    return { recordSaved: true, photoUploaded: false };
+  }
+
+  // PHASE 2: Resolve central Drive folder config and upload photo into the employee's distinct folder.
   let mainDriveConfig = preloadedDriveConfig?.folderId
     ? preloadedDriveConfig
     : await fetchMainDriveStorageConfig();
 
   if (!mainDriveConfig?.folderId) {
-    const currentEmail = auth.currentUser?.email?.trim().toLowerCase() || '';
+    const currentEmail = liveUser.email?.trim().toLowerCase() || '';
     const connectedDriveEmail = (getConnectedDriveEmail() || '').trim().toLowerCase();
     const isMainConnected =
       Boolean(getDriveAccessToken()) &&
@@ -1292,46 +1497,10 @@ export async function uploadFieldActivityWithPhoto(
       });
     } else {
       throw new MainDriveNotConfiguredError(
-        `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) has not been initialized yet. Ask the Main Administrator to set up the central folder in Admin Portal → Drive Storage.`
+        `Record saved in Field Activities, but Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) is not initialized yet.`
       );
     }
   }
-
-  const liveUser = auth.currentUser;
-  const liveUid = liveUser?.uid || activity.workerId;
-  const activityRef = doc(db, 'field_activities', activity.id);
-
-  // Fetch live worker profile from Firestore so workerName, employeeId, and department
-  // match firestore.rules identityMatches() verbatim (avoiding stale mobile cache or trim drift).
-  let liveWorker: WorkerProfile | null = null;
-  if (liveUser) {
-    try {
-      const workerSnap = await withTimeout(
-        getDoc(doc(db, 'workers', liveUser.uid)),
-        7000,
-        'Worker profile lookup'
-      );
-      if (workerSnap.exists()) {
-        liveWorker = workerSnap.data() as WorkerProfile;
-      }
-    } catch {
-      // Fall back to passed activity fields if offline/transient error
-    }
-  }
-
-  const effectiveWorkerName =
-    (liveWorker?.fullName && liveWorker.fullName.length >= 2
-      ? liveWorker.fullName
-      : activity.workerName.trim()
-    ).slice(0, 100);
-  const effectiveEmployeeId =
-    (liveWorker?.employeeId && liveWorker.employeeId.length >= 2
-      ? liveWorker.employeeId
-      : activity.employeeId.trim()
-    ).slice(0, 40);
-  const effectiveDepartment = liveWorker
-    ? liveWorker.department
-    : activity.department?.trim().slice(0, 80);
 
   const driveResult = await uploadFieldPhotoToDrive(
     {
@@ -1344,15 +1513,7 @@ export async function uploadFieldActivityWithPhoto(
     mainDriveConfig
   );
 
-  const safeBarangay = (activity.barangay.trim() || 'Maasin City').slice(0, 60);
-  const safeActivityType = (activity.activityType.trim() || 'Field Activity').slice(0, 60);
-  const safeDescription = (activity.description.trim() || safeActivityType).slice(0, 1000);
-  const safeActivityDate = /^\d{4}-\d{2}-\d{2}$/.test(activity.activityDate)
-    ? activity.activityDate
-    : new Date().toISOString().slice(0, 10);
-  const safeTimeLogged = /^\d{2}:\d{2}$/.test(activity.timeLogged)
-    ? activity.timeLogged
-    : '00:00';
+  // PHASE 3: Attach the Google Drive photo links onto the already-created field_activities document.
   const safeWebViewLink =
     driveResult.driveWebViewLink &&
     driveResult.driveWebViewLink.startsWith('https://drive.google.com/')
@@ -1365,103 +1526,41 @@ export async function uploadFieldActivityWithPhoto(
     )
       ? driveResult.driveImageUrl.slice(0, 500)
       : `https://drive.google.com/thumbnail?id=${driveResult.driveFileId}&sz=w1600`;
-  const safeFilePath =
-    (driveResult.driveFilePath || `OCA Fieldwork Photos/${activity.id}.jpg`).slice(0, 300);
+  const safeFilePath = (
+    driveResult.driveFilePath || `OCA Fieldwork Photos/${activity.id}.jpg`
+  ).slice(0, 300);
 
-  const activityPayload: Record<string, unknown> = {
-    id: activity.id,
-    workerId: liveUid,
-    workerName: effectiveWorkerName,
-    employeeId: effectiveEmployeeId,
-    barangay: safeBarangay,
-    activityType: safeActivityType,
-    description: safeDescription,
-    activityDate: safeActivityDate,
-    timeLogged: safeTimeLogged,
-    latitude: Number(activity.latitude.toFixed(6)),
-    longitude: Number(activity.longitude.toFixed(6)),
-    gpsAccuracy: Math.max(0, Math.min(50000, Math.round(activity.gpsAccuracy))),
-    gpsSource: activity.gpsSource === 'gps' ? 'gps' : 'approximate',
-    photoId: activity.photoId,
+  const driveAttachPayload: Record<string, unknown> = {
     hasPhoto: true,
     photoStorage: 'google_drive',
     driveFileId: driveResult.driveFileId,
     driveFilePath: safeFilePath,
     driveWebViewLink: safeWebViewLink,
     driveImageUrl: safeImageUrl,
-    verificationStatus: 'submitted',
-    adminNotes: '',
-    createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
   if (
     driveResult.driveFolderId &&
     /^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFolderId)
   ) {
-    activityPayload.driveFolderId = driveResult.driveFolderId;
-  }
-  if (effectiveDepartment && effectiveDepartment.length >= 2 && effectiveDepartment.length <= 80) {
-    activityPayload.department = effectiveDepartment;
+    driveAttachPayload.driveFolderId = driveResult.driveFolderId;
   }
 
   try {
-    await setDoc(activityRef, activityPayload);
+    await withTimeout(
+      updateDoc(activityRef, driveAttachPayload),
+      12000,
+      'Linking Google Drive photo to field activity'
+    );
   } catch (error) {
-    const errCode =
-      typeof error === 'object' && error !== null && 'code' in error
-        ? String((error as { code?: unknown }).code || '').toLowerCase()
-        : '';
-    const errMsg = error instanceof Error ? error.message.toLowerCase() : '';
-    const isPermissionDenied =
-      errCode.includes('permission-denied') ||
-      errMsg.includes('missing or insufficient permissions');
-
-    if (isPermissionDenied) {
-      // If a previous attempt already committed this activity doc to Firestore,
-      // setDoc triggers `allow update` (which denies overwriting createdAt). Treat as already synced.
-      try {
-        const existingSnap = await getDoc(activityRef);
-        if (
-          existingSnap.exists() &&
-          existingSnap.data()?.workerId === liveUid
-        ) {
-          return;
-        }
-      } catch {
-        // Not already saved; fall through to diagnostic error
-      }
-
-      const diagParts: string[] = [];
-      if (!liveUser) {
-        diagParts.push('not signed in');
-      } else {
-        if (!liveUser.emailVerified) diagParts.push('email not verified');
-        if (!liveWorker) {
-          diagParts.push(`no workers/${liveUser.uid} profile in ${FIRESTORE_DATABASE_ID}`);
-        } else {
-          if (liveWorker.status !== 'approved') {
-            diagParts.push(`worker status is "${liveWorker.status}" (must be "approved")`);
-          }
-          if (liveWorker.fullName.length < 2) diagParts.push('fullName too short');
-          if (liveWorker.employeeId.length < 2) diagParts.push('employeeId too short');
-          if (liveWorker.department && liveWorker.department.length < 2) {
-            diagParts.push('department invalid');
-          }
-        }
-      }
-      if (diagParts.length > 0) {
-        throw new Error(
-          `Firestore denied saving this activity (${diagParts.join('; ')}).`
-        );
-      }
-    }
-
     handleFirestoreError(
       error,
-      OperationType.WRITE,
+      OperationType.UPDATE,
       `field_activities/${activity.id}`
     );
   }
+
+  return { recordSaved: true, photoUploaded: true };
 }
 
 export async function fetchActivityPhotoById(

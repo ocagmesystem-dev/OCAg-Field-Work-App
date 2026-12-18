@@ -1684,7 +1684,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                   <Eye className="w-3.5 h-3.5" />
                                   Photo & GPS
                                 </button>
-                                {act.driveWebViewLink && (
+                                {act.driveWebViewLink ? (
                                   <a
                                     href={act.driveWebViewLink}
                                     target="_blank"
@@ -1695,7 +1695,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     <ExternalLink className="w-3.5 h-3.5" />
                                     Drive
                                   </a>
-                                )}
+                                ) : act.photoStorage === 'pending_drive' ? (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-[#784905] font-medium"
+                                    title="Activity recorded in Firestore; photo is pending upload to the employee's Google Drive folder."
+                                  >
+                                    Photo Pending
+                                  </span>
+                                ) : null}
                                 <button
                                   type="button"
                                   onClick={() => {

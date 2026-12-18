@@ -114,10 +114,11 @@ const UPLOAD_TIMEOUT_MS = 55000;
 
 async function uploadWithTimeout(
   item: QueuedFieldActivity,
-  mainDriveConfig?: DriveStorageConfig | null
-): Promise<void> {
-  await Promise.race([
-    uploadFieldActivityWithPhoto(item, mainDriveConfig),
+  mainDriveConfig?: DriveStorageConfig | null,
+  options?: { skipDriveUpload?: boolean }
+): Promise<{ recordSaved: boolean; photoUploaded: boolean }> {
+  return Promise.race([
+    uploadFieldActivityWithPhoto(item, mainDriveConfig, options),
     new Promise<never>((_, reject) =>
       setTimeout(
         () => reject(new Error('Network timeout — queued locally for auto-upload')),
@@ -282,11 +283,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     refreshQueue();
   }, [refreshQueue]);
 
-  // Automatically clear any queued activity whose ID is already saved in cloudActivities
+  // Only clear a queued activity once its Firestore record BOTH exists AND has the Google Drive photo linked.
+  // Never delete a queued photo if the record is still `pending_drive`!
   useEffect(() => {
     if (queuedItems.length === 0 || cloudActivities.length === 0) return;
-    const syncedIds = new Set(cloudActivities.map((a) => a.id));
-    const alreadySynced = queuedItems.filter((item) => syncedIds.has(item.id));
+    const fullySyncedIds = new Set(
+      cloudActivities
+        .filter((a) => a.photoStorage === 'google_drive' && Boolean(a.driveFileId))
+        .map((a) => a.id)
+    );
+    const alreadySynced = queuedItems.filter((item) => fullySyncedIds.has(item.id));
     if (alreadySynced.length === 0) return;
     void Promise.all(
       alreadySynced.map((item) => removeQueuedActivity(item.id))
@@ -481,44 +487,36 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
         activeDriveConfig?.folderId && latestStatus.ready
       );
 
-      if ((items.length === 0 || !isDriveReadyNow) && queuedPlansList.length === 0) {
-        if (items.length > 0) {
-          const reason = !activeDriveConfig?.folderId
-            ? 'No Drive folder saved in Firestore (app_settings/drive_storage).'
-            : latestStatus.error
-              ? `Backend status check failed: ${latestStatus.error}`
-              : 'Backend reports Google Drive webhook/relay is not connected.';
-          setSyncMessage(
-            `Queued photos waiting to upload: ${reason}`
-          );
-        }
-        return;
-      }
-
       setSyncing(true);
       setSyncMessage('');
       let uploadedCount = 0;
+      let recordOnlyCount = 0;
       let uploadedPlansCount = 0;
       let driveAuthBlocked = false;
       let lastUploadError = '';
 
-      if (items.length > 0 && isDriveReadyNow) {
+      if (items.length > 0) {
         for (const item of items) {
           if (typeof navigator !== 'undefined' && !navigator.onLine) {
             break;
           }
           try {
-            await uploadWithTimeout(
+            const outcome = await uploadWithTimeout(
               {
                 ...item,
                 workerName: workerProfile.fullName,
                 employeeId: workerProfile.employeeId,
                 department: workerProfile.department,
               },
-              activeDriveConfig
+              activeDriveConfig,
+              { skipDriveUpload: !isDriveReadyNow }
             );
-            await removeQueuedActivity(item.id);
-            uploadedCount++;
+            if (outcome.photoUploaded) {
+              await removeQueuedActivity(item.id);
+              uploadedCount++;
+            } else if (outcome.recordSaved) {
+              recordOnlyCount++;
+            }
           } catch (err) {
             if (err instanceof DriveAuthRequiredError) {
               driveAuthBlocked = true;
@@ -544,7 +542,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               lowerMsg.includes('upload relay') ||
               lowerMsg.includes('permission') ||
               lowerMsg.includes('awaiting approval') ||
-              lowerMsg.includes('denied')
+              lowerMsg.includes('denied') ||
+              lowerMsg.includes('not uploaded to google drive')
             ) {
               break;
             }
@@ -588,7 +587,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
       if (driveAuthBlocked) {
         setSyncMessage(
-          `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting Main Admin activation. Queued photos remain safely stored on this device.`
+          `Field activity record is saved in Firebase, but central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting activation. Queued photos remain safely stored on this device.`
+        );
+      } else if (recordOnlyCount > 0 && uploadedCount === 0 && uploadedPlansCount === 0) {
+        const reason = !activeDriveConfig?.folderId
+          ? 'No Drive folder saved in Firestore (app_settings/drive_storage).'
+          : latestStatus.error
+            ? `Backend status check failed: ${latestStatus.error}`
+            : 'Backend reports Google Drive webhook/relay is not connected.';
+        setSyncMessage(
+          `${recordOnlyCount} record${recordOnlyCount === 1 ? '' : 's'} saved in Field Activities. Photos stay queued for Google Drive: ${reason}`
         );
       } else if (uploadedCount > 0 || uploadedPlansCount > 0) {
         const parts: string[] = [];
@@ -694,34 +702,38 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     const isDriveReadyNow = Boolean(
       activeDriveConfig?.folderId && latestStatus.ready
     );
-    const canUploadNow =
+    const canSaveRecordNow =
       isEffectivelyOnline &&
       liveOnline &&
       Boolean(auth.currentUser) &&
-      isDriveReadyNow &&
       (workerProfile?.status === 'approved' || isAdminUser);
 
     let immediateErrorMessage = '';
-    if (canUploadNow) {
+    let recordWasSaved = false;
+    if (canSaveRecordNow) {
       try {
-        await uploadWithTimeout(item, activeDriveConfig);
-        setSyncMessage(
-          `Field photo uploaded to Main Account Google Drive (${
-            activeDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
-          }) and link saved in Firebase.`
-        );
-        setActiveTab('activities');
-        return;
+        const outcome = await uploadWithTimeout(item, activeDriveConfig, {
+          skipDriveUpload: !isDriveReadyNow,
+        });
+        recordWasSaved = outcome.recordSaved;
+        if (outcome.photoUploaded) {
+          setSyncMessage(
+            `Record saved in Field Activities and photo uploaded to your Google Drive folder (${
+              activeDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+            }).`
+          );
+          setActiveTab('activities');
+          return;
+        }
       } catch (err) {
         immediateErrorMessage =
-          err instanceof Error ? err.message : 'Photo upload failed.';
+          err instanceof Error ? err.message : 'Failed to save field activity.';
         if (
           err instanceof DriveAuthRequiredError ||
           err instanceof MainDriveNotConfiguredError
         ) {
           setDriveError(err.message);
         }
-        // Fall back immediately to offline queue if upload fails or times out
       }
     }
 
@@ -731,16 +743,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     await refreshQueue();
     setSyncMessage(
       immediateErrorMessage
-        ? `Saved to queue for auto-retry. Upload error: ${immediateErrorMessage}`
-        : isEffectivelyOnline && liveOnline && !isDriveReadyNow
-          ? `Saved to queue. ${
+        ? `Saved to queue for auto-retry. ${immediateErrorMessage}`
+        : recordWasSaved
+          ? `Record saved in Field Activities. Photo stays queued and will upload to your Google Drive folder once ${
               !activeDriveConfig?.folderId
-                ? 'Central Drive folder is not saved in Firestore yet.'
+                ? 'the central Drive folder is configured'
                 : latestStatus.error
-                  ? `Backend check failed: ${latestStatus.error}`
-                  : `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting activation.`
-            }`
-          : 'Saved to offline queue. It will automatically upload to the Main Account Google Drive when connected.'
+                  ? `backend connects (${latestStatus.error})`
+                  : 'central Drive storage is active'
+            }.`
+          : 'Saved to offline queue. It will save to Field Activities first, then upload the photo to your Google Drive folder when connected.'
     );
     setActiveTab('activities');
   };
@@ -1412,7 +1424,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                     </div>
                   ) : (
                     <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
-                      {queuedItems.map((item) => (
+                      {queuedItems.map((item) => {
+                        const savedPendingDrive = cloudActivities.some(
+                          (a) =>
+                            a.id === item.id &&
+                            a.photoStorage === 'pending_drive'
+                        );
+                        return (
                         <div
                           key={item.id}
                           className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -1420,7 +1438,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                           <div className="min-w-0">
                             <div className="flex items-center gap-2 text-xs text-[#784905] font-semibold">
                               <CloudOff className="w-3.5 h-3.5 shrink-0" />
-                              Queued Offline · Brgy. {item.barangay}
+                              {savedPendingDrive
+                                ? `Record Saved · Photo Pending Drive · Brgy. ${item.barangay}`
+                                : `Queued Offline · Brgy. ${item.barangay}`}
                             </div>
                             <div className="text-sm font-semibold text-slate-900 mt-0.5">
                               {item.activityType}
@@ -1453,7 +1473,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                             View GPS Photo
                           </button>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </section>
@@ -1546,7 +1567,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-3 shrink-0">
-                            {act.driveWebViewLink && (
+                            {act.driveWebViewLink ? (
                               <a
                                 href={act.driveWebViewLink}
                                 target="_blank"
@@ -1557,7 +1578,11 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                                 <ExternalLink className="w-3 h-3" />
                                 Drive
                               </a>
-                            )}
+                            ) : act.photoStorage === 'pending_drive' ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-[11px] font-semibold text-[#784905]">
+                                Photo Pending
+                              </span>
+                            ) : null}
                             <div className="flex items-center gap-1.5 text-xs font-mono text-[#166B1A] tabular-nums">
                               <MapPin className="w-3.5 h-3.5 text-[#0891C7]" />
                               {act.latitude.toFixed(4)}, {act.longitude.toFixed(4)}

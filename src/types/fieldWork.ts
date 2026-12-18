@@ -2,7 +2,7 @@ export type WorkerStatus = 'pending' | 'approved' | 'suspended';
 export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
 export type GpsSource = 'gps' | 'approximate';
 export type AdminRole = 'main' | 'office_admin';
-export type PhotoStorageProvider = 'google_drive';
+export type PhotoStorageProvider = 'pending_drive' | 'google_drive';
 export type DriveFolderSharingMode = 'anyone_writer' | 'approved_workers';
 
 export interface DriveStorageConfig {

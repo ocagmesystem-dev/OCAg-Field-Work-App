@@ -249,7 +249,7 @@
         },
         "photoStorage": {
           "type": "string",
-          "enum": ["google_drive"]
+          "enum": ["pending_drive", "google_drive"]
         },
         "driveFolderId": {
           "type": "string",
@@ -314,10 +314,6 @@
         "photoId",
         "hasPhoto",
         "photoStorage",
-        "driveFileId",
-        "driveFilePath",
-        "driveWebViewLink",
-        "driveImageUrl",
         "verificationStatus",
         "adminNotes",
         "createdAt",

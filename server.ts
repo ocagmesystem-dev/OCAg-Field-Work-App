@@ -1476,6 +1476,84 @@ export async function createApp(): Promise<{
         res.status(400).json({ error: 'Valid activityId is required.' });
         return;
       }
+
+      // Enforce record-first invariant: NEVER upload a photo to Google Drive unless
+      // the corresponding field_activities/{activityId} record is already committed in Firestore.
+      const activityDocRes = await fetch(
+        getFirestoreDocumentUrl('field_activities', body.activityId),
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${userVerification.user.idToken}` },
+        }
+      );
+      if (!activityDocRes.ok) {
+        const detail = await activityDocRes.text().catch(() => '');
+        console.error(
+          `Blocked Drive upload: field_activities/${body.activityId} lookup returned HTTP ${activityDocRes.status}`,
+          detail.slice(0, 200)
+        );
+        res.status(activityDocRes.status === 404 ? 409 : 403).json({
+          error:
+            activityDocRes.status === 404
+              ? 'Activity record must be saved in Field Activities before uploading the photo to Google Drive.'
+              : 'You do not have permission to attach a photo to this Field Activity record.',
+          activityRecordMissing: activityDocRes.status === 404,
+        });
+        return;
+      }
+
+      const activityDocJson = (await activityDocRes.json()) as {
+        fields?: {
+          workerId?: { stringValue?: string };
+          workerName?: { stringValue?: string };
+          employeeId?: { stringValue?: string };
+          photoStorage?: { stringValue?: string };
+          driveFolderId?: { stringValue?: string };
+          driveFileId?: { stringValue?: string };
+          driveFilePath?: { stringValue?: string };
+          driveWebViewLink?: { stringValue?: string };
+          driveImageUrl?: { stringValue?: string };
+        };
+      };
+      const savedFields = activityDocJson.fields || {};
+      if (
+        !uploaderCheck.isMainAdmin &&
+        savedFields.workerId?.stringValue &&
+        savedFields.workerId.stringValue !== userVerification.user.uid
+      ) {
+        res.status(403).json({
+          error: 'You can only upload photos for your own Field Activity records.',
+        });
+        return;
+      }
+
+      // Idempotency guard: if this record already has a linked Drive photo, return it without re-uploading.
+      const existingDriveFileId = savedFields.driveFileId?.stringValue;
+      if (
+        savedFields.photoStorage?.stringValue === 'google_drive' &&
+        existingDriveFileId &&
+        isValidDriveId(existingDriveFileId)
+      ) {
+        res.json({
+          driveFolderId:
+            savedFields.driveFolderId?.stringValue &&
+            isValidDriveId(savedFields.driveFolderId.stringValue)
+              ? savedFields.driveFolderId.stringValue
+              : targetFolderId,
+          driveFileId: existingDriveFileId,
+          driveFilePath:
+            savedFields.driveFilePath?.stringValue ||
+            `${folderName}/${body.activityId}.jpg`,
+          driveWebViewLink:
+            savedFields.driveWebViewLink?.stringValue ||
+            `https://drive.google.com/file/d/${existingDriveFileId}/view`,
+          driveImageUrl:
+            savedFields.driveImageUrl?.stringValue ||
+            `https://drive.google.com/thumbnail?id=${existingDriveFileId}&sz=w1600`,
+        });
+        return;
+      }
+
       if (typeof body.imageData !== 'string') {
         res.status(400).json({ error: 'Photo data is required.' });
         return;
@@ -1507,10 +1585,14 @@ export async function createApp(): Promise<{
           ? body.timeLogged.replace(/[^0-9]/g, '').slice(0, 4) || '0000'
           : '0000';
       const workerName =
+        (savedFields.workerName?.stringValue &&
+          savedFields.workerName.stringValue.trim()) ||
         (uploaderCheck.workerName && uploaderCheck.workerName.trim()) ||
         (typeof body.workerName === 'string' && body.workerName.trim()) ||
         userVerification.user.email;
       const employeeId =
+        (savedFields.employeeId?.stringValue &&
+          savedFields.employeeId.stringValue.trim()) ||
         (uploaderCheck.employeeId && uploaderCheck.employeeId.trim()) ||
         (typeof body.employeeId === 'string' && body.employeeId.trim()) ||
         'OCA';
