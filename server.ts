@@ -475,7 +475,15 @@ async function verifyFirebaseAdmin(
 
 async function verifyAuthorizedUploader(
   user: VerifiedUserContext
-): Promise<{ ok: true; isMainAdmin: boolean } | { ok: false; error: string }> {
+): Promise<
+  | {
+      ok: true;
+      isMainAdmin: boolean;
+      workerName?: string;
+      employeeId?: string;
+    }
+  | { ok: false; error: string }
+> {
   if (MAIN_ADMIN_EMAILS.has(user.email)) {
     return { ok: true, isMainAdmin: true };
   }
@@ -518,7 +526,11 @@ async function verifyAuthorizedUploader(
     };
   }
   const workerJson = (await workerRes.json()) as {
-    fields?: { status?: { stringValue?: string } };
+    fields?: {
+      status?: { stringValue?: string };
+      fullName?: { stringValue?: string };
+      employeeId?: { stringValue?: string };
+    };
   };
   if (workerJson.fields?.status?.stringValue !== 'approved') {
     return {
@@ -526,7 +538,147 @@ async function verifyAuthorizedUploader(
       error: 'Your field worker account must be approved before uploading photos.',
     };
   }
-  return { ok: true, isMainAdmin: false };
+  return {
+    ok: true,
+    isMainAdmin: false,
+    workerName: workerJson.fields?.fullName?.stringValue,
+    employeeId: workerJson.fields?.employeeId?.stringValue,
+  };
+}
+
+function buildEmployeeDriveFolderName(
+  workerName: string,
+  employeeId: string
+): string {
+  const cleanName = workerName
+    .replace(/[/\\:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+  const cleanId = employeeId
+    .replace(/[/\\:*?"<>|\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 30);
+  if (cleanName && cleanId && cleanId.toUpperCase() !== 'OCA') {
+    return `${cleanName} (${cleanId})`.slice(0, 115);
+  }
+  return cleanName || cleanId || 'Field Employee';
+}
+
+const employeeSubfolderCache = new Map<
+  string,
+  { id: string; name: string; webViewLink: string }
+>();
+
+async function findOrCreateDriveSubfolderServer(
+  accessToken: string,
+  parentFolderId: string,
+  subfolderName: string
+): Promise<
+  | { ok: true; id: string; name: string; webViewLink: string }
+  | { ok: false; status: number; error: string }
+> {
+  const cleanName = subfolderName.trim().slice(0, 115) || 'Field Employee';
+  const cacheKey = `${parentFolderId}::${cleanName.toLowerCase()}`;
+  const cached = employeeSubfolderCache.get(cacheKey);
+  if (cached) {
+    return { ok: true, ...cached };
+  }
+
+  const escapedName = cleanName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const query = encodeURIComponent(
+    `name='${escapedName}' and '${parentFolderId}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false`
+  );
+  const searchRes = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${query}&spaces=drive&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,webViewLink)&pageSize=1`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  );
+  if (searchRes.status === 401) {
+    return { ok: false, status: 401, error: 'Google Drive session expired.' };
+  }
+  if (!searchRes.ok) {
+    const errText = await searchRes.text().catch(() => '');
+    return {
+      ok: false,
+      status: searchRes.status,
+      error: `Unable to look up employee folder "${cleanName}" (${searchRes.status})${
+        errText ? `: ${errText.slice(0, 120)}` : ''
+      }`,
+    };
+  }
+  const searchJson = (await searchRes.json()) as {
+    files?: Array<{ id?: string; name?: string; webViewLink?: string }>;
+  };
+  const existing = searchJson.files?.[0];
+  if (existing?.id && isValidDriveId(existing.id)) {
+    const result = {
+      id: existing.id,
+      name: existing.name || cleanName,
+      webViewLink:
+        existing.webViewLink &&
+        existing.webViewLink.startsWith('https://drive.google.com/')
+          ? existing.webViewLink
+          : `https://drive.google.com/drive/folders/${existing.id}`,
+    };
+    employeeSubfolderCache.set(cacheKey, result);
+    return { ok: true, ...result };
+  }
+
+  const createRes = await fetch(
+    'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id,name,webViewLink',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentFolderId],
+      }),
+    }
+  );
+  if (createRes.status === 401) {
+    return { ok: false, status: 401, error: 'Google Drive session expired.' };
+  }
+  if (!createRes.ok) {
+    const errText = await createRes.text().catch(() => '');
+    return {
+      ok: false,
+      status: createRes.status,
+      error: `Unable to create employee folder "${cleanName}" (${createRes.status})${
+        errText ? `: ${errText.slice(0, 120)}` : ''
+      }`,
+    };
+  }
+  const created = (await createRes.json()) as {
+    id?: string;
+    name?: string;
+    webViewLink?: string;
+  };
+  if (!created.id || !isValidDriveId(created.id)) {
+    return {
+      ok: false,
+      status: 502,
+      error: `Google Drive did not return a valid folder ID for "${cleanName}".`,
+    };
+  }
+  const result = {
+    id: created.id,
+    name: created.name || cleanName,
+    webViewLink:
+      created.webViewLink &&
+      created.webViewLink.startsWith('https://drive.google.com/')
+        ? created.webViewLink
+        : `https://drive.google.com/drive/folders/${created.id}`,
+  };
+  employeeSubfolderCache.set(cacheKey, result);
+  return { ok: true, ...result };
 }
 
 async function fetchStoredDriveConfigFromFirestore(
@@ -1270,13 +1422,19 @@ export async function createApp(): Promise<{
           ? body.timeLogged.replace(/[^0-9]/g, '').slice(0, 4) || '0000'
           : '0000';
       const workerName =
-        typeof body.workerName === 'string'
-          ? body.workerName.trim().slice(0, 100)
-          : userVerification.user.email;
+        (uploaderCheck.workerName && uploaderCheck.workerName.trim()) ||
+        (typeof body.workerName === 'string' && body.workerName.trim()) ||
+        userVerification.user.email;
       const employeeId =
-        typeof body.employeeId === 'string'
-          ? body.employeeId.trim().slice(0, 40)
-          : 'OCA';
+        (uploaderCheck.employeeId && uploaderCheck.employeeId.trim()) ||
+        (typeof body.employeeId === 'string' && body.employeeId.trim()) ||
+        'OCA';
+      const safeWorkerName = workerName.slice(0, 100);
+      const safeEmployeeId = employeeId.slice(0, 40);
+      const employeeFolderName = buildEmployeeDriveFolderName(
+        safeWorkerName,
+        safeEmployeeId
+      );
       const latitude =
         typeof body.latitude === 'number' && Number.isFinite(body.latitude)
           ? body.latitude
@@ -1288,7 +1446,7 @@ export async function createApp(): Promise<{
 
       const barangaySlug = sanitizeFileSegmentServer(barangay);
       const fileName = `OCA_${barangaySlug}_${activityDate}_${timeLogged}_${body.activityId}.jpg`;
-      const description = `Brgy. ${barangay} | ${activityType} | ${workerName} (${employeeId}) | GPS ${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+      const description = `Brgy. ${barangay} | ${activityType} | ${safeWorkerName} (${safeEmployeeId}) | GPS ${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
 
       // Path 1: Permanent server-side Google Apps Script uploader owned by ocagmesystem@gmail.com (if configured)
       if (webhook) {
@@ -1300,6 +1458,7 @@ export async function createApp(): Promise<{
             action: 'upload',
             secret: webhook.secret,
             folderId: targetFolderId,
+            subfolderName: employeeFolderName,
             fileName,
             mimeType: decoded.mimeType,
             description,
@@ -1312,25 +1471,56 @@ export async function createApp(): Promise<{
           });
           return;
         }
-        const hookData = (await hookRes.json().catch(() => ({}))) as {
+        const hookText = await hookRes.text().catch(() => '');
+        let hookData: {
           fileId?: string;
+          folderId?: string;
+          folderName?: string;
           name?: string;
           webViewLink?: string;
           error?: string;
-        };
+        } = {};
+        try {
+          hookData = JSON.parse(hookText);
+        } catch {
+          hookData = {};
+        }
         if (!hookData.fileId || !isValidDriveId(hookData.fileId)) {
+          const snippet = hookText
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 200);
+          console.error(
+            `Drive relay did not return a file ID (HTTP ${hookRes.status}, folder ${targetFolderId}):`,
+            snippet
+          );
           res.status(502).json({
-            error:
-              hookData.error ||
-              'Central Google Drive upload relay did not return a valid file ID.',
+            error: `Central Google Drive upload relay did not return a valid file ID. Relay said: ${
+              hookData.error || snippet || '(empty response)'
+            }`,
           });
           return;
         }
         const driveFileId = hookData.fileId;
+        const resolvedFolderId =
+          hookData.folderId && isValidDriveId(hookData.folderId)
+            ? hookData.folderId
+            : targetFolderId;
+        const resolvedSubfolderSegment =
+          hookData.folderId && isValidDriveId(hookData.folderId)
+            ? (hookData.folderName || employeeFolderName).trim()
+            : '';
+        const driveFilePath = resolvedSubfolderSegment
+          ? `${folderName}/${resolvedSubfolderSegment}/${hookData.name || fileName}`.slice(
+              0,
+              300
+            )
+          : `${folderName}/${hookData.name || fileName}`.slice(0, 300);
         res.json({
-          driveFolderId: targetFolderId,
+          driveFolderId: resolvedFolderId,
           driveFileId,
-          driveFilePath: `${folderName}/${hookData.name || fileName}`,
+          driveFilePath,
           driveWebViewLink:
             hookData.webViewLink &&
             hookData.webViewLink.startsWith('https://drive.google.com/')
@@ -1352,9 +1542,34 @@ export async function createApp(): Promise<{
         return;
       }
 
+      // Automatically find or create the employee's designated subfolder inside the central folder
+      const employeeSubfolder = await findOrCreateDriveSubfolderServer(
+        mainDriveToken,
+        targetFolderId,
+        employeeFolderName
+      );
+      if (!employeeSubfolder.ok) {
+        if (employeeSubfolder.status === 401) {
+          mainAccountDriveRelay = null;
+          res.status(503).json({
+            error: `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) session expired. Ask the Main Administrator to reconnect Google Drive in Admin Portal → Drive Storage.`,
+            driveAuthExpired: uploaderCheck.isMainAdmin,
+            mainDriveOffline: true,
+          });
+          return;
+        }
+        res.status(employeeSubfolder.status >= 400 ? employeeSubfolder.status : 502).json({
+          error: employeeSubfolder.error,
+        });
+        return;
+      }
+
+      const uploadParentFolderId = employeeSubfolder.id;
+      const uploadSubfolderName = employeeSubfolder.name;
+
       const metadata = {
         name: fileName,
-        parents: [targetFolderId],
+        parents: [uploadParentFolderId],
         mimeType: decoded.mimeType,
         description,
       };
@@ -1451,10 +1666,12 @@ export async function createApp(): Promise<{
           ? uploaded.webViewLink
           : `https://drive.google.com/file/d/${driveFileId}/view`;
       const driveImageUrl = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
-      const driveFilePath = `${folderName}/${uploaded.name || fileName}`;
+      const driveFilePath = `${folderName}/${uploadSubfolderName}/${
+        uploaded.name || fileName
+      }`.slice(0, 300);
 
       res.json({
-        driveFolderId: targetFolderId,
+        driveFolderId: uploadParentFolderId,
         driveFileId,
         driveFilePath,
         driveWebViewLink,
@@ -1463,6 +1680,176 @@ export async function createApp(): Promise<{
     } catch {
       res.status(500).json({
         error: 'Unable to upload field photo to Main Account Google Drive via backend.',
+      });
+    }
+  });
+
+  app.post('/api/drive/ensure-employee-folders', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can create employee folders in central Google Drive.`,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        folderId?: unknown;
+        workers?: unknown;
+      };
+      const rawWorkers = Array.isArray(body.workers) ? body.workers : [];
+      const subfolderNames = Array.from(
+        new Set(
+          rawWorkers
+            .slice(0, 200)
+            .map((entry) => {
+              if (!entry || typeof entry !== 'object') return '';
+              const rec = entry as { fullName?: unknown; employeeId?: unknown };
+              const fullName =
+                typeof rec.fullName === 'string' ? rec.fullName.trim() : '';
+              const employeeId =
+                typeof rec.employeeId === 'string' ? rec.employeeId.trim() : '';
+              if (!fullName && !employeeId) return '';
+              return buildEmployeeDriveFolderName(fullName, employeeId);
+            })
+            .filter(Boolean)
+        )
+      );
+
+      if (subfolderNames.length === 0) {
+        res.json({ folders: [] });
+        return;
+      }
+
+      const storedConfig = await fetchStoredDriveConfigFromFirestore(
+        verification.idToken
+      );
+      const targetFolderId =
+        (isValidDriveId(body.folderId) ? body.folderId : '') ||
+        storedConfig?.folderId ||
+        '';
+      if (!isValidDriveId(targetFolderId)) {
+        res.status(400).json({
+          error:
+            'Central Google Drive folder is not initialized yet. Link the central folder first.',
+        });
+        return;
+      }
+
+      const webhook = getConfiguredMainDriveWebhook();
+      if (webhook) {
+        const hookRes = await fetch(webhook.url, {
+          method: 'POST',
+          redirect: 'follow',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'ensure_folders',
+            secret: webhook.secret,
+            folderId: targetFolderId,
+            subfolderNames,
+          }),
+        });
+        if (hookRes.ok) {
+          const hookText = await hookRes.text().catch(() => '');
+          try {
+            const hookJson = JSON.parse(hookText) as {
+              ok?: boolean;
+              folders?: Array<{
+                name?: string;
+                folderId?: string;
+                folderUrl?: string;
+              }>;
+              error?: string;
+            };
+            if (hookJson.ok && Array.isArray(hookJson.folders)) {
+              const sanitized = hookJson.folders
+                .filter((f) => f.folderId && isValidDriveId(f.folderId))
+                .map((f) => ({
+                  name: String(f.name || ''),
+                  folderId: String(f.folderId),
+                  folderUrl:
+                    f.folderUrl &&
+                    f.folderUrl.startsWith('https://drive.google.com/')
+                      ? f.folderUrl
+                      : `https://drive.google.com/drive/folders/${f.folderId}`,
+                }));
+              res.json({ folders: sanitized, mode: 'webhook' });
+              return;
+            }
+          } catch {
+            // Fall through to direct Drive token if older Apps Script doesn't support ensure_folders yet
+          }
+        }
+      }
+
+      const headerDriveToken = extractGoogleDriveToken(req);
+      if (headerDriveToken) {
+        const mainCheck =
+          await verifyAndCacheMainAccountDriveToken(headerDriveToken);
+        if (!mainCheck.ok) {
+          res.status(mainCheck.status).json({
+            error: mainCheck.error,
+            driveAuthExpired: mainCheck.driveAuthExpired,
+          });
+          return;
+        }
+      }
+
+      const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
+      if (!mainDriveToken) {
+        res.status(503).json({
+          error: webhook
+            ? `Update your Google Apps Script Web App with the latest code in Admin Portal → Drive Storage (or click "Connect ${BOOTSTRAP_ADMIN_EMAIL}") to create all employee folders.`
+            : `Connect ${BOOTSTRAP_ADMIN_EMAIL} Google Drive first to create employee folders.`,
+          driveAuthExpired: true,
+          mainDriveOffline: true,
+        });
+        return;
+      }
+
+      const folders: Array<{
+        name: string;
+        folderId: string;
+        folderUrl: string;
+      }> = [];
+      for (const name of subfolderNames) {
+        const result = await findOrCreateDriveSubfolderServer(
+          mainDriveToken,
+          targetFolderId,
+          name
+        );
+        if (!result.ok) {
+          if (result.status === 401) {
+            mainAccountDriveRelay = null;
+            res.status(503).json({
+              error: `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) session expired. Reconnect Google Drive and try again.`,
+              driveAuthExpired: true,
+              mainDriveOffline: true,
+            });
+            return;
+          }
+          res.status(result.status >= 400 ? result.status : 502).json({
+            error: result.error,
+          });
+          return;
+        }
+        folders.push({
+          name: result.name,
+          folderId: result.id,
+          folderUrl: result.webViewLink,
+        });
+      }
+
+      res.json({ folders, mode: 'main_session' });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to create employee Google Drive folders.',
       });
     }
   });

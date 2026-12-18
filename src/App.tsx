@@ -361,6 +361,110 @@ function AppContent() {
     return unsub;
   }, []);
 
+  // Mobile offline-to-online recovery: if the PWA launched offline (which disables
+  // Firestore network) or slept while offline, automatically re-enable Firestore
+  // network, refresh auth token, and restore live session when connectivity returns.
+  useEffect(() => {
+    let active = true;
+    const recoverOnlineSession = async () => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      try {
+        await auth.authStateReady();
+      } catch {
+        // Ignore auth readiness errors
+      }
+      if (!active) return;
+      const liveUser = auth.currentUser;
+      if (!liveUser) return;
+
+      try {
+        await liveUser.getIdToken(false);
+        await setFirestoreNetworkEnabled(true);
+      } catch {
+        try {
+          await liveUser.getIdToken(true);
+          await setFirestoreNetworkEnabled(true);
+        } catch {
+          return;
+        }
+      }
+      if (!active) return;
+
+      setUser(liveUser);
+      setOfflineSession(null);
+
+      try {
+        const [adminResult, profileResult] = await Promise.allSettled([
+          resolveAdminAccess(
+            liveUser.uid,
+            liveUser.email,
+            liveUser.displayName
+          ),
+          fetchMyWorkerProfile(liveUser.uid, liveUser.email),
+        ]);
+        if (!active) return;
+
+        const cached = loadCachedSession();
+        const adminCtx =
+          adminResult.status === 'fulfilled'
+            ? adminResult.value
+            : {
+                isAdmin: cached?.uid === liveUser.uid ? cached.isAdminUser : false,
+                role: cached?.uid === liveUser.uid ? (cached.adminRole ?? null) : null,
+                assignedOffice:
+                  cached?.uid === liveUser.uid ? (cached.adminOffice ?? null) : null,
+                officeId:
+                  cached?.uid === liveUser.uid ? (cached.adminOfficeId ?? null) : null,
+              };
+        const resolvedProfile =
+          profileResult.status === 'fulfilled' && profileResult.value
+            ? profileResult.value
+            : cached?.uid === liveUser.uid
+              ? cached.workerProfile
+              : null;
+
+        setIsAdminUser(adminCtx.isAdmin);
+        setAdminRole(adminCtx.role);
+        setAdminOffice(adminCtx.assignedOffice);
+        setAdminOfficeId(adminCtx.officeId);
+        if (resolvedProfile) {
+          setWorkerProfile(resolvedProfile);
+        }
+        saveCachedSession({
+          uid: liveUser.uid,
+          email: liveUser.email || '',
+          displayName: liveUser.displayName || '',
+          isAdminUser: adminCtx.isAdmin,
+          adminRole: adminCtx.role,
+          adminOffice: adminCtx.assignedOffice,
+          adminOfficeId: adminCtx.officeId,
+          workerProfile: resolvedProfile,
+        });
+      } catch {
+        // Keep existing profile if transient lookup fails
+      }
+    };
+
+    const handleOnline = () => {
+      void recoverOnlineSession();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void recoverOnlineSession();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      active = false;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
   // Real-time admin revocation enforcement: if the Primary Main Account revokes
   // a delegated admin account, immediately strip their Admin Portal access.
   useEffect(() => {

@@ -66,6 +66,11 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: ({ sameOrigin, url }) =>
+                sameOrigin && url.pathname.startsWith('/api/'),
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({ sameOrigin, url }) =>
                 sameOrigin &&
                 !url.pathname.startsWith('/api/') &&
                 (/\.(?:js|mjs|css|ts|tsx|png|jpg|jpeg|ico|svg|webp|geojson|woff2?)$/i.test(

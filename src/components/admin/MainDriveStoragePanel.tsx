@@ -7,6 +7,7 @@ import {
   Database,
   ExternalLink,
   FolderOpen,
+  FolderPlus,
   HardDrive,
   Link2,
   RefreshCw,
@@ -22,6 +23,8 @@ import {
 } from '../../lib/firebase';
 import {
   BackendDriveStatus,
+  EmployeeDriveFolderInfo,
+  ensureEmployeeDriveFolders,
   fetchBackendDriveStatus,
   getConnectedDriveEmail,
   getDriveAccessToken,
@@ -68,6 +71,10 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
   );
   const [saving, setSaving] = useState(false);
   const [syncingWorkers, setSyncingWorkers] = useState(false);
+  const [creatingEmployeeFolders, setCreatingEmployeeFolders] = useState(false);
+  const [employeeFolders, setEmployeeFolders] = useState<
+    EmployeeDriveFolderInfo[]
+  >([]);
   const [feedback, setFeedback] = useState<{
     type: 'ok' | 'err';
     text: string;
@@ -281,6 +288,54 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
     }
   };
 
+  const approvedWorkersList = useMemo(
+    () =>
+      workers
+        .filter((w) => w.status === 'approved')
+        .map((w) => ({
+          fullName: w.fullName,
+          employeeId: w.employeeId,
+        })),
+    [workers]
+  );
+
+  const handleCreateEmployeeFolders = async () => {
+    if (!config?.folderId) return;
+    if (approvedWorkersList.length === 0) {
+      setFeedback({
+        type: 'ok',
+        text: 'No approved employees found yet. Folders will be created automatically when workers are approved or upload photos.',
+      });
+      return;
+    }
+    setCreatingEmployeeFolders(true);
+    setFeedback(null);
+    try {
+      if (backendStatus.mode !== 'webhook' && !getDriveAccessToken()) {
+        await connectMainAccountDrive();
+      }
+      const folders = await ensureEmployeeDriveFolders(
+        approvedWorkersList,
+        config.folderId
+      );
+      setEmployeeFolders(folders);
+      setFeedback({
+        type: 'ok',
+        text: `Verified/created ${folders.length} individual employee photo folder(s) inside "${config.folderName}". Every worker's uploaded photos will automatically store in their designated folder.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to create employee folders in Google Drive.',
+      });
+    } finally {
+      setCreatingEmployeeFolders(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Architecture Summary Banner */}
@@ -449,6 +504,17 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
               </a>
               <button
                 type="button"
+                disabled={creatingEmployeeFolders}
+                onClick={() => void handleCreateEmployeeFolders()}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#166B1A] bg-[#EFF7EF] text-xs font-semibold text-[#145318] hover:bg-[#E1F1E1] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-[#166B1A]" />
+                {creatingEmployeeFolders
+                  ? 'Creating Folders...'
+                  : `Create Employee Folders (${approvedWorkersList.length})`}
+              </button>
+              <button
+                type="button"
                 disabled={syncingWorkers}
                 onClick={handleSyncApprovedWorkers}
                 className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] disabled:opacity-50 whitespace-nowrap"
@@ -459,6 +525,44 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
                   : `Share with Approved Workers (${approvedWorkerEmails.length})`}
               </button>
             </div>
+          </div>
+
+          <div className="rounded-xl bg-[#F7F9F4] border border-[#DCE6D8] p-3.5 space-y-2">
+            <div className="text-xs font-semibold text-[#145318]">
+              Automatic Per-Employee Photo Subfolders
+            </div>
+            <p className="text-[11px] text-slate-600 leading-relaxed">
+              Every uploaded field photo is automatically routed into each
+              employee&apos;s designated subfolder inside{' '}
+              <span className="font-semibold">{config.folderName}</span>{' '}
+              (named{' '}
+              <span className="font-mono text-[10px]">
+                Full Name (Employee ID)
+              </span>
+              ). Click <strong>Create Employee Folders</strong> above to
+              pre-create folders for all approved employees right now.
+            </p>
+            {employeeFolders.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                {employeeFolders.map((folder) => (
+                  <a
+                    key={folder.folderId}
+                    href={folder.folderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-white border border-[#CBDAC7] hover:bg-[#EFF7EF] text-xs text-[#0F1F14] transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                      <FolderOpen className="w-3.5 h-3.5 text-[#166B1A] shrink-0" />
+                      <span className="truncate font-medium">
+                        {folder.name}
+                      </span>
+                    </span>
+                    <ExternalLink className="w-3 h-3 text-slate-400 shrink-0" />
+                  </a>
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -631,9 +735,10 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
             </h3>
             <p className="text-xs text-slate-600 leading-relaxed">
               Browser Drive OAuth sessions expire after ~1 hour or when the server
-              restarts. For unattended 24/7 field worker uploads directly into{' '}
+              restarts. For unattended 24/7 field worker uploads directly into each
+              employee&apos;s designated subfolder inside{' '}
               <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span>&apos;s
-              Drive, deploy this 20-line Google Apps Script under{' '}
+              Drive, deploy this Google Apps Script under{' '}
               <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> as a{' '}
               <strong>Web App</strong> (<strong>Execute as: Me</strong>,{' '}
               <strong>Who has access: Anyone</strong>) and set{' '}
@@ -645,13 +750,16 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
                 MAIN_DRIVE_UPLOAD_SECRET
               </code>{' '}
               in your hosting environment variables (such as Vercel Project Settings
-              → Environment Variables or AI Studio Settings → Secrets).
+              → Environment Variables or AI Studio Settings → Secrets). If you
+              already deployed an earlier version, paste this updated code and
+              redeploy a <strong>New version</strong> so photos route into each
+              employee&apos;s subfolder.
             </p>
           </div>
           <button
             type="button"
             onClick={() => {
-              const scriptCode = `const UPLOAD_SECRET = 'REPLACE_WITH_YOUR_SECRET';\nfunction doPost(e) {\n  const body = JSON.parse(e.postData.contents);\n  if (!body.secret || body.secret !== UPLOAD_SECRET) {\n    return ContentService.createTextOutput(JSON.stringify({ error: 'Unauthorized' })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const folder = DriveApp.getFolderById(body.folderId);\n  const bytes = Utilities.base64Decode(body.imageBase64);\n  const blob = Utilities.newBlob(bytes, body.mimeType || 'image/jpeg', body.fileName);\n  const file = folder.createFile(blob);\n  if (body.description) file.setDescription(body.description);\n  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n  return ContentService.createTextOutput(JSON.stringify({\n    fileId: file.getId(),\n    name: file.getName(),\n    webViewLink: file.getUrl()\n  })).setMimeType(ContentService.MimeType.JSON);\n}`;
+              const scriptCode = `const UPLOAD_SECRET = 'REPLACE_WITH_YOUR_SECRET';\nfunction getOrCreateSubfolder(parentFolder, subfolderName) {\n  const clean = String(subfolderName || '').trim();\n  if (!clean) return parentFolder;\n  const existing = parentFolder.getFoldersByName(clean);\n  if (existing.hasNext()) return existing.next();\n  return parentFolder.createFolder(clean);\n}\nfunction doPost(e) {\n  const body = JSON.parse(e.postData.contents);\n  if (!body.secret || body.secret !== UPLOAD_SECRET) {\n    return ContentService.createTextOutput(JSON.stringify({ error: 'Unauthorized' })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const rootFolder = DriveApp.getFolderById(body.folderId);\n  if (body.action === 'ensure_folders' && Array.isArray(body.subfolderNames)) {\n    const folders = body.subfolderNames.map(function (name) {\n      const sub = getOrCreateSubfolder(rootFolder, name);\n      return { name: sub.getName(), folderId: sub.getId(), folderUrl: sub.getUrl() };\n    });\n    return ContentService.createTextOutput(JSON.stringify({ ok: true, folders: folders })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const targetFolder = getOrCreateSubfolder(rootFolder, body.subfolderName);\n  const bytes = Utilities.base64Decode(body.imageBase64);\n  const blob = Utilities.newBlob(bytes, body.mimeType || 'image/jpeg', body.fileName);\n  const file = targetFolder.createFile(blob);\n  if (body.description) file.setDescription(body.description);\n  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n  return ContentService.createTextOutput(JSON.stringify({\n    fileId: file.getId(),\n    folderId: targetFolder.getId(),\n    folderName: targetFolder.getName(),\n    name: file.getName(),\n    webViewLink: file.getUrl()\n  })).setMimeType(ContentService.MimeType.JSON);\n}`;
               void navigator.clipboard.writeText(scriptCode).then(() => {
                 setCopiedScript(true);
                 window.setTimeout(() => setCopiedScript(false), 3000);

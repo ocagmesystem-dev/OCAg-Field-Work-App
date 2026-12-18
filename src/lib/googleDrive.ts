@@ -57,20 +57,22 @@ class BackendHttpError extends Error {
 // Strictly in-memory OAuth access token cache for the Main Account ONLY (never persisted to storage)
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveEmail: string | null = null;
-let firebaseIdTokenProvider: (() => Promise<string | null>) | null = null;
+let firebaseIdTokenProvider:
+  | ((forceRefresh?: boolean) => Promise<string | null>)
+  | null = null;
 const driveListeners = new Set<() => void>();
 
 export function setFirebaseIdTokenProvider(
-  provider: () => Promise<string | null>
+  provider: (forceRefresh?: boolean) => Promise<string | null>
 ): void {
   firebaseIdTokenProvider = provider;
 }
 
-async function getRequiredFirebaseIdToken(): Promise<string> {
+async function getRequiredFirebaseIdToken(forceRefresh = false): Promise<string> {
   if (!firebaseIdTokenProvider) {
     throw new Error('Authentication provider is not initialized.');
   }
-  const token = await firebaseIdTokenProvider();
+  const token = await firebaseIdTokenProvider(forceRefresh);
   if (!token) {
     throw new Error('Sign in to your account before calling backend Drive APIs.');
   }
@@ -128,10 +130,11 @@ async function callBackendDriveApi<T>(
     driveToken?: string | null;
     body?: Record<string, unknown>;
     firebaseIdToken?: string | null;
-  }
+  },
+  isTokenRetry = false
 ): Promise<T> {
   const idToken =
-    options.firebaseIdToken || (await getRequiredFirebaseIdToken());
+    options.firebaseIdToken || (await getRequiredFirebaseIdToken(isTokenRetry));
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${idToken}`,
@@ -146,6 +149,7 @@ async function callBackendDriveApi<T>(
   const res = await fetch(path, {
     method: options.method,
     headers,
+    cache: 'no-store',
     ...(options.body ? { body: JSON.stringify(options.body) } : {}),
   });
 
@@ -157,6 +161,17 @@ async function callBackendDriveApi<T>(
   } & T;
 
   if (!res.ok) {
+    // On mobile wake/resume, cached Firebase ID tokens may expire; retry once with force refresh
+    if (
+      res.status === 401 &&
+      !isTokenRetry &&
+      !options.firebaseIdToken &&
+      !payload.driveAuthExpired &&
+      !payload.mainDriveOffline &&
+      !payload.mainDriveNotConfigured
+    ) {
+      return callBackendDriveApi<T>(path, options, true);
+    }
     if (payload.mainDriveNotConfigured) {
       throw new MainDriveNotConfiguredError(payload.error);
     }
@@ -532,6 +547,29 @@ export async function uploadFieldPhotoToDrive(
       imageData: activity.imageData,
     },
   });
+}
+
+export interface EmployeeDriveFolderInfo {
+  name: string;
+  folderId: string;
+  folderUrl: string;
+}
+
+export async function ensureEmployeeDriveFolders(
+  workers: Array<{ fullName: string; employeeId: string }>,
+  folderId?: string
+): Promise<EmployeeDriveFolderInfo[]> {
+  const data = await callBackendDriveApi<{
+    folders?: EmployeeDriveFolderInfo[];
+  }>('/api/drive/ensure-employee-folders', {
+    method: 'POST',
+    driveToken: getDriveAccessToken(),
+    body: {
+      folderId,
+      workers,
+    },
+  });
+  return Array.isArray(data.folders) ? data.folders : [];
 }
 
 export async function deleteDriveFileIfAccessible(

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   limit,
@@ -37,12 +37,15 @@ import {
   db,
   deleteFieldWorkPlan,
   enqueuePendingPlan,
+  fetchMainDriveStorageConfig,
   getPendingPlans,
+  loadCachedMainDriveStorageConfig,
   loadCachedWorkerActivities,
   loadCachedWorkerPlans,
   removePendingPlan,
   saveCachedWorkerActivities,
   saveCachedWorkerPlans,
+  setFirestoreNetworkEnabled,
   signOutUser,
   subscribeMainDriveStorageConfig,
   updateFieldWorkPlan,
@@ -107,7 +110,7 @@ interface WorkerPortalProps {
   onFirestorePermissionDenied?: () => void;
 }
 
-const UPLOAD_TIMEOUT_MS = 20000;
+const UPLOAD_TIMEOUT_MS = 55000;
 
 async function uploadWithTimeout(
   item: QueuedFieldActivity,
@@ -158,6 +161,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     uid ? getPendingPlans(uid) : []
   );
   const [syncing, setSyncing] = useState(false);
+  const syncInFlightRef = useRef(false);
   const [syncMessage, setSyncMessage] = useState('');
   const [backendDriveStatus, setBackendDriveStatus] =
     useState<BackendDriveStatus>({
@@ -166,8 +170,12 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
       connectedAtIso: null,
     });
+  const backendDriveStatusRef = useRef<BackendDriveStatus>(backendDriveStatus);
+  backendDriveStatusRef.current = backendDriveStatus;
   const [mainDriveConfig, setMainDriveConfig] =
-    useState<DriveStorageConfig | null>(null);
+    useState<DriveStorageConfig | null>(() => loadCachedMainDriveStorageConfig());
+  const mainDriveConfigRef = useRef<DriveStorageConfig | null>(mainDriveConfig);
+  mainDriveConfigRef.current = mainDriveConfig;
   const [mainDriveConfigLoaded, setMainDriveConfigLoaded] = useState(false);
   const [driveError, setDriveError] = useState('');
   const centralDriveReady = Boolean(
@@ -208,7 +216,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
   const checkLiveBackendDriveStatus = useCallback(async (): Promise<BackendDriveStatus> => {
     if (isOfflineSession || !auth.currentUser || !isEffectivelyOnline) {
-      return backendDriveStatus;
+      return backendDriveStatusRef.current;
     }
     let status = await fetchBackendDriveStatus();
     if (!status.ready && isAdminUser) {
@@ -218,6 +226,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
         status = await fetchBackendDriveStatus();
       }
     }
+    backendDriveStatusRef.current = status;
     setBackendDriveStatus(status);
     if (status.ready) {
       setDriveError('');
@@ -418,68 +427,135 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   // Automatic Upload Engine when internet is connected
   const syncPendingQueue = useCallback(async () => {
     const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
-    if (!isEffectivelyOnline || !liveOnline || syncing) return;
+    if (!isEffectivelyOnline || !liveOnline || syncInFlightRef.current) return;
     if (!auth.currentUser) return;
     if (!workerProfile || (workerProfile.status !== 'approved' && !isAdminUser)) {
       return;
     }
-    const items = await getQueuedActivities(uid);
-    const queuedPlansList = getPendingPlans(uid);
-    if (items.length === 0 && queuedPlansList.length === 0) {
-      return;
-    }
 
-    let isDriveReadyNow = centralDriveReady;
-    if (items.length > 0 && !isDriveReadyNow) {
-      const freshStatus = await checkLiveBackendDriveStatus();
-      isDriveReadyNow = Boolean(mainDriveConfig?.folderId && freshStatus.ready);
-    }
-
-    if ((items.length === 0 || !isDriveReadyNow) && queuedPlansList.length === 0) {
-      if (items.length > 0) {
-        setSyncMessage(
-          `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) backend relay is currently offline. Ask the Main Administrator to open Admin Portal → Drive Storage and click "Connect ${BOOTSTRAP_ADMIN_EMAIL}" (or configure the 24/7 Apps Script Bridge).`
-        );
+    syncInFlightRef.current = true;
+    try {
+      const items = await getQueuedActivities(uid);
+      const queuedPlansList = getPendingPlans(uid);
+      if (items.length === 0 && queuedPlansList.length === 0) {
+        return;
       }
-      return;
-    }
 
-    setSyncing(true);
-    setSyncMessage('');
-    let uploadedCount = 0;
-    let uploadedPlansCount = 0;
-    let driveAuthBlocked = false;
+      // Ensure Firestore network is enabled after mobile offline launches / sleep
+      await setFirestoreNetworkEnabled(true);
 
-    if (items.length > 0 && isDriveReadyNow) {
-      for (const item of items) {
+      let activeDriveConfig = mainDriveConfigRef.current;
+      let latestStatus = backendDriveStatusRef.current;
+
+      if (items.length > 0) {
+        if (!activeDriveConfig?.folderId) {
+          try {
+            const fetchedCfg = await fetchMainDriveStorageConfig();
+            if (fetchedCfg?.folderId) {
+              activeDriveConfig = fetchedCfg;
+              mainDriveConfigRef.current = fetchedCfg;
+              setMainDriveConfig(fetchedCfg);
+              setMainDriveConfigLoaded(true);
+            }
+          } catch {
+            // Keep existing config if transient read fails
+          }
+        }
+        if (!latestStatus.ready) {
+          latestStatus = await checkLiveBackendDriveStatus();
+        }
+      }
+
+      const isDriveReadyNow = Boolean(
+        activeDriveConfig?.folderId && latestStatus.ready
+      );
+
+      if ((items.length === 0 || !isDriveReadyNow) && queuedPlansList.length === 0) {
+        if (items.length > 0) {
+          const reason = !activeDriveConfig?.folderId
+            ? 'No Drive folder saved in Firestore (app_settings/drive_storage).'
+            : latestStatus.error
+              ? `Backend status check failed: ${latestStatus.error}`
+              : 'Backend reports Google Drive webhook/relay is not connected.';
+          setSyncMessage(
+            `Queued photos waiting to upload: ${reason}`
+          );
+        }
+        return;
+      }
+
+      setSyncing(true);
+      setSyncMessage('');
+      let uploadedCount = 0;
+      let uploadedPlansCount = 0;
+      let driveAuthBlocked = false;
+      let lastUploadError = '';
+
+      if (items.length > 0 && isDriveReadyNow) {
+        for (const item of items) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            break;
+          }
+          try {
+            await uploadWithTimeout(
+              {
+                ...item,
+                workerName: workerProfile.fullName,
+                employeeId: workerProfile.employeeId,
+                department: workerProfile.department,
+              },
+              activeDriveConfig
+            );
+            await removeQueuedActivity(item.id);
+            uploadedCount++;
+          } catch (err) {
+            if (err instanceof DriveAuthRequiredError) {
+              driveAuthBlocked = true;
+              setDriveError(err.message);
+              await updateQueuedActivityError(item.id, err.message);
+              break;
+            }
+            if (err instanceof MainDriveNotConfiguredError) {
+              lastUploadError = err.message;
+              setDriveError(err.message);
+              await updateQueuedActivityError(item.id, err.message);
+              break;
+            }
+            const msg = err instanceof Error ? err.message : 'Upload failed';
+            lastUploadError = msg;
+            await updateQueuedActivityError(item.id, msg);
+            if (
+              msg.toLowerCase().includes('timeout') ||
+              msg.toLowerCase().includes('offline') ||
+              msg.toLowerCase().includes('unavailable')
+            ) {
+              break;
+            }
+          }
+        }
+      }
+
+      for (const plan of queuedPlansList) {
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
           break;
         }
         try {
-          await uploadWithTimeout(
-            {
-              ...item,
+          await Promise.race([
+            createFieldWorkPlan({
+              ...plan,
               workerName: workerProfile.fullName,
               employeeId: workerProfile.employeeId,
               department: workerProfile.department,
-            },
-            mainDriveConfig
-          );
-          await removeQueuedActivity(item.id);
-          uploadedCount++;
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Network timeout')), UPLOAD_TIMEOUT_MS)
+            ),
+          ]);
+          removePendingPlan(uid, plan.id);
+          uploadedPlansCount++;
         } catch (err) {
-          if (err instanceof DriveAuthRequiredError) {
-            driveAuthBlocked = true;
-            setDriveError(err.message);
-            break;
-          }
-          if (err instanceof MainDriveNotConfiguredError) {
-            setDriveError(err.message);
-            await updateQueuedActivityError(item.id, err.message);
-            break;
-          }
-          const msg = err instanceof Error ? err.message : 'Upload failed';
-          await updateQueuedActivityError(item.id, msg);
+          const msg = err instanceof Error ? err.message : 'Plan sync failed';
+          updatePendingPlanError(uid, plan.id, msg);
           if (
             msg.toLowerCase().includes('timeout') ||
             msg.toLowerCase().includes('offline') ||
@@ -489,84 +565,58 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
           }
         }
       }
-    }
 
-    for (const plan of queuedPlansList) {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        break;
-      }
-      try {
-        await Promise.race([
-          createFieldWorkPlan({
-            ...plan,
-            workerName: workerProfile.fullName,
-            employeeId: workerProfile.employeeId,
-            department: workerProfile.department,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Network timeout')), UPLOAD_TIMEOUT_MS)
-          ),
-        ]);
-        removePendingPlan(uid, plan.id);
-        uploadedPlansCount++;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Plan sync failed';
-        updatePendingPlanError(uid, plan.id, msg);
-        if (
-          msg.toLowerCase().includes('timeout') ||
-          msg.toLowerCase().includes('offline') ||
-          msg.toLowerCase().includes('unavailable')
-        ) {
-          break;
+      await refreshQueue();
+      setPendingPlans(getPendingPlans(uid));
+
+      if (driveAuthBlocked) {
+        setSyncMessage(
+          `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting Main Admin activation. Queued photos remain safely stored on this device.`
+        );
+      } else if (uploadedCount > 0 || uploadedPlansCount > 0) {
+        const parts: string[] = [];
+        if (uploadedCount > 0) {
+          parts.push(
+            `${uploadedCount} field ${
+              uploadedCount === 1 ? 'photo' : 'photos'
+            } uploaded to ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive (links saved in Firebase)`
+          );
         }
+        if (uploadedPlansCount > 0) {
+          parts.push(
+            `${uploadedPlansCount} field work ${
+              uploadedPlansCount === 1 ? 'plan' : 'plans'
+            }`
+          );
+        }
+        setSyncMessage(`Synced ${parts.join(' and ')}.`);
+      } else if (lastUploadError) {
+        setSyncMessage(`Auto-upload paused — ${lastUploadError}`);
       }
-    }
-
-    await refreshQueue();
-    setPendingPlans(getPendingPlans(uid));
-    setSyncing(false);
-    if (driveAuthBlocked) {
-      setSyncMessage(
-        `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting Main Admin activation. Queued photos remain safely stored on this device.`
-      );
-    } else if (uploadedCount > 0 || uploadedPlansCount > 0) {
-      const parts: string[] = [];
-      if (uploadedCount > 0) {
-        parts.push(
-          `${uploadedCount} field ${
-            uploadedCount === 1 ? 'photo' : 'photos'
-          } uploaded to ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive (links saved in Firebase)`
-        );
-      }
-      if (uploadedPlansCount > 0) {
-        parts.push(
-          `${uploadedPlansCount} field work ${
-            uploadedPlansCount === 1 ? 'plan' : 'plans'
-          }`
-        );
-      }
-      setSyncMessage(`Synced ${parts.join(' and ')}.`);
+    } finally {
+      syncInFlightRef.current = false;
+      setSyncing(false);
     }
   }, [
     isEffectivelyOnline,
-    syncing,
     workerProfile,
     isAdminUser,
     uid,
     refreshQueue,
-    mainDriveConfig,
-    centralDriveReady,
+    checkLiveBackendDriveStatus,
   ]);
 
   useEffect(() => {
     if (
       isEffectivelyOnline &&
-      ((queuedItems.length > 0 && centralDriveReady) || pendingPlans.length > 0)
+      !isOfflineSession &&
+      (queuedItems.length > 0 || pendingPlans.length > 0)
     ) {
-      syncPendingQueue();
+      void syncPendingQueue();
     }
   }, [
     isEffectivelyOnline,
+    isOfflineSession,
     queuedItems.length,
     pendingPlans.length,
     centralDriveReady,
@@ -574,22 +624,59 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     syncPendingQueue,
   ]);
 
-  // Periodic background retry in case mobile OS resumes Wi-Fi/Cellular without firing window 'online'
+  // Immediate & periodic background retry when mobile OS regains signal or wakes from sleep
   useEffect(() => {
-    if (!isEffectivelyOnline || (queuedItems.length === 0 && pendingPlans.length === 0)) return;
-    const timer = window.setInterval(() => {
-      syncPendingQueue();
-    }, 15000);
-    return () => window.clearInterval(timer);
-  }, [isEffectivelyOnline, queuedItems.length, pendingPlans.length, syncPendingQueue]);
+    if (!isEffectivelyOnline || isOfflineSession || (queuedItems.length === 0 && pendingPlans.length === 0)) {
+      return;
+    }
+    const triggerSync = () => {
+      void syncPendingQueue();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncPendingQueue();
+      }
+    };
+    const timer = window.setInterval(triggerSync, 15000);
+    window.addEventListener('online', triggerSync);
+    window.addEventListener('focus', triggerSync);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('online', triggerSync);
+      window.removeEventListener('focus', triggerSync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [isEffectivelyOnline, isOfflineSession, queuedItems.length, pendingPlans.length, syncPendingQueue]);
 
   const handleSubmitFieldWork = async (item: QueuedFieldActivity) => {
     const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
-    let isDriveReadyNow = centralDriveReady;
-    if (isEffectivelyOnline && liveOnline && auth.currentUser && !isDriveReadyNow) {
-      const freshStatus = await checkLiveBackendDriveStatus();
-      isDriveReadyNow = Boolean(mainDriveConfig?.folderId && freshStatus.ready);
+    let activeDriveConfig = mainDriveConfigRef.current;
+    let latestStatus = backendDriveStatusRef.current;
+
+    if (isEffectivelyOnline && liveOnline && auth.currentUser) {
+      await setFirestoreNetworkEnabled(true);
+      if (!activeDriveConfig?.folderId) {
+        try {
+          const fetchedCfg = await fetchMainDriveStorageConfig();
+          if (fetchedCfg?.folderId) {
+            activeDriveConfig = fetchedCfg;
+            mainDriveConfigRef.current = fetchedCfg;
+            setMainDriveConfig(fetchedCfg);
+            setMainDriveConfigLoaded(true);
+          }
+        } catch {
+          // Proceed to queue fallback if transient network error occurs
+        }
+      }
+      if (!latestStatus.ready) {
+        latestStatus = await checkLiveBackendDriveStatus();
+      }
     }
+
+    const isDriveReadyNow = Boolean(
+      activeDriveConfig?.folderId && latestStatus.ready
+    );
     const canUploadNow =
       isEffectivelyOnline &&
       liveOnline &&
@@ -597,17 +684,20 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       isDriveReadyNow &&
       (workerProfile?.status === 'approved' || isAdminUser);
 
+    let immediateErrorMessage = '';
     if (canUploadNow) {
       try {
-        await uploadWithTimeout(item, mainDriveConfig);
+        await uploadWithTimeout(item, activeDriveConfig);
         setSyncMessage(
           `Field photo uploaded to Main Account Google Drive (${
-            mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+            activeDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
           }) and link saved in Firebase.`
         );
         setActiveTab('activities');
         return;
       } catch (err) {
+        immediateErrorMessage =
+          err instanceof Error ? err.message : 'Photo upload failed.';
         if (
           err instanceof DriveAuthRequiredError ||
           err instanceof MainDriveNotConfiguredError
@@ -618,12 +708,22 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       }
     }
 
-    await enqueueOfflineActivity(item);
+    await enqueueOfflineActivity(
+      immediateErrorMessage ? { ...item, lastError: immediateErrorMessage } : item
+    );
     await refreshQueue();
     setSyncMessage(
-      isEffectivelyOnline && liveOnline && !centralDriveReady && mainDriveConfigLoaded
-        ? `Saved to queue. Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting activation by the Main Administrator — your photo will auto-upload once active.`
-        : 'Saved to offline queue. It will automatically upload to the Main Account Google Drive when connected.'
+      immediateErrorMessage
+        ? `Saved to queue for auto-retry. Upload error: ${immediateErrorMessage}`
+        : isEffectivelyOnline && liveOnline && !isDriveReadyNow
+          ? `Saved to queue. ${
+              !activeDriveConfig?.folderId
+                ? 'Central Drive folder is not saved in Firestore yet.'
+                : latestStatus.error
+                  ? `Backend check failed: ${latestStatus.error}`
+                  : `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) is awaiting activation.`
+            }`
+          : 'Saved to offline queue. It will automatically upload to the Main Account Google Drive when connected.'
     );
     setActiveTab('activities');
   };
@@ -1256,14 +1356,25 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
                   {queuedItems.length > 0 && !centralDriveReady && isEffectivelyOnline && (
                     <div className="p-3.5 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="text-xs text-[#784905]">
-                        <strong>Waiting for Main Account Drive storage:</strong>{' '}
-                        {queuedItems.length} queued photo
-                        {queuedItems.length === 1 ? '' : 's'} will upload
-                        automatically into{' '}
-                        {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
-                        &apos;s Google Drive once the Main Administrator activates
-                        central Drive storage.
+                      <div className="text-xs text-[#784905] space-y-1">
+                        <div>
+                          <strong>Waiting for Main Account Drive storage:</strong>{' '}
+                          {queuedItems.length} queued photo
+                          {queuedItems.length === 1 ? '' : 's'} will upload
+                          automatically into{' '}
+                          {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
+                          &apos;s Google Drive once connected.
+                        </div>
+                        {mainDriveConfigLoaded && (
+                          <div className="text-[11px] font-mono text-[#925808] break-words">
+                            Diagnostic:{' '}
+                            {!mainDriveConfig?.folderId
+                              ? 'no Drive folder saved in Firestore (app_settings/drive_storage).'
+                              : backendDriveStatus.error
+                                ? `backend status check failed: ${backendDriveStatus.error}`
+                                : 'backend reports Drive not connected (webhook not configured).'}
+                          </div>
+                        )}
                       </div>
                       {isAdminUser && (
                         <button

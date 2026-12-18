@@ -293,11 +293,18 @@ export const db = (() => {
 })();
 export const auth = getAuth(app);
 
-setFirebaseIdTokenProvider(async () => {
+setFirebaseIdTokenProvider(async (forceRefresh = false) => {
   if (!auth.currentUser) return null;
   try {
-    return await auth.currentUser.getIdToken(false);
+    return await auth.currentUser.getIdToken(forceRefresh);
   } catch {
+    if (!forceRefresh) {
+      try {
+        return await auth.currentUser.getIdToken(true);
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 });
@@ -1119,6 +1126,28 @@ export async function registerWorkerProfile(input: {
 }
 
 const DRIVE_STORAGE_SETTING_REF = () => doc(db, 'app_settings', 'drive_storage');
+const DRIVE_STORAGE_CACHE_KEY = 'oca_main_drive_config_v1';
+
+export function loadCachedMainDriveStorageConfig(): DriveStorageConfig | null {
+  try {
+    const raw = localStorage.getItem(DRIVE_STORAGE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DriveStorageConfig;
+    return parsed?.folderId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedMainDriveStorageConfig(cfg: DriveStorageConfig | null): void {
+  try {
+    if (cfg?.folderId) {
+      localStorage.setItem(DRIVE_STORAGE_CACHE_KEY, JSON.stringify(cfg));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export async function fetchMainDriveStorageConfig(): Promise<DriveStorageConfig | null> {
   const path = 'app_settings/drive_storage';
@@ -1129,15 +1158,25 @@ export async function fetchMainDriveStorageConfig(): Promise<DriveStorageConfig 
       7000,
       'Main Drive storage settings lookup'
     );
-    return snap.exists() ? (snap.data() as DriveStorageConfig) : null;
+    const data = snap.exists() ? (snap.data() as DriveStorageConfig) : null;
+    if (data) {
+      saveCachedMainDriveStorageConfig(data);
+    }
+    return data;
   } catch (error) {
     try {
       const cached = await getDocFromCache(docRef);
       if (cached.exists()) {
-        return cached.data() as DriveStorageConfig;
+        const data = cached.data() as DriveStorageConfig;
+        saveCachedMainDriveStorageConfig(data);
+        return data;
       }
     } catch {
       // Ignore cache miss
+    }
+    const localCached = loadCachedMainDriveStorageConfig();
+    if (localCached) {
+      return localCached;
     }
     const msg = error instanceof Error ? error.message.toLowerCase() : '';
     if (
@@ -1158,7 +1197,11 @@ export function subscribeMainDriveStorageConfig(
   return onSnapshot(
     DRIVE_STORAGE_SETTING_REF(),
     (snap) => {
-      onUpdate(snap.exists() ? (snap.data() as DriveStorageConfig) : null);
+      const data = snap.exists() ? (snap.data() as DriveStorageConfig) : null;
+      if (data) {
+        saveCachedMainDriveStorageConfig(data);
+      }
+      onUpdate(data);
     },
     (err) => {
       if (onError) {
@@ -1223,10 +1266,9 @@ export async function uploadFieldActivityWithPhoto(
 ): Promise<void> {
   // Always target the Main Account's central Google Drive folder;
   // Firestore strictly stores ONLY the Google Drive photo link & metadata.
-  let mainDriveConfig =
-    preloadedDriveConfig !== undefined
-      ? preloadedDriveConfig
-      : await fetchMainDriveStorageConfig();
+  let mainDriveConfig = preloadedDriveConfig?.folderId
+    ? preloadedDriveConfig
+    : await fetchMainDriveStorageConfig();
 
   if (!mainDriveConfig?.folderId) {
     const currentEmail = auth.currentUser?.email?.trim().toLowerCase() || '';
