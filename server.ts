@@ -345,16 +345,26 @@ async function verifyFirebaseUser(
     firebaseConfig.apiKey
   )}`;
 
-  const requestReferer =
+  const rawReferer =
     typeof req.headers.referer === 'string' &&
     req.headers.referer.startsWith('http')
       ? req.headers.referer
       : typeof req.headers.origin === 'string' &&
           req.headers.origin.startsWith('http')
         ? `${req.headers.origin}/`
-        : (process.env.APP_URL || '').trim()
-          ? `${(process.env.APP_URL || '').trim().replace(/\/+$/, '')}/`
-          : `https://${firebaseConfig.projectId}.firebaseapp.com/`;
+        : '';
+
+  const isLocalReferer =
+    /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(
+      rawReferer
+    );
+
+  const requestReferer =
+    rawReferer && !isLocalReferer
+      ? rawReferer
+      : (process.env.APP_URL || '').trim()
+        ? `${(process.env.APP_URL || '').trim().replace(/\/+$/, '')}/`
+        : `https://${firebaseConfig.projectId}.firebaseapp.com/`;
 
   const authRes = await fetch(lookupUrl, {
     method: 'POST',
@@ -1193,8 +1203,10 @@ async function startServer(): Promise<void> {
       if (webhook && !mainAccountDriveRelay) {
         const hookRes = await fetch(webhook.url, {
           method: 'POST',
+          redirect: 'follow',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            action: 'upload',
             secret: webhook.secret,
             folderId: targetFolderId,
             fileName,
@@ -1209,7 +1221,7 @@ async function startServer(): Promise<void> {
           });
           return;
         }
-        const hookData = (await hookRes.json()) as {
+        const hookData = (await hookRes.json().catch(() => ({}))) as {
           fileId?: string;
           name?: string;
           webViewLink?: string;

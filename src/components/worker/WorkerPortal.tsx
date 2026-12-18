@@ -54,6 +54,8 @@ import {
   BackendDriveStatus,
   DriveAuthRequiredError,
   fetchBackendDriveStatus,
+  fetchDriveAccountEmail,
+  getDriveAccessToken,
   GOOGLE_DRIVE_FOLDER_NAME,
   MainDriveNotConfiguredError,
 } from '../../lib/googleDrive';
@@ -202,26 +204,45 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     'list' | 'calendar' | 'dtr'
   >('list');
 
+  const checkLiveBackendDriveStatus = useCallback(async (): Promise<BackendDriveStatus> => {
+    if (isOfflineSession || !auth.currentUser || !isEffectivelyOnline) {
+      return backendDriveStatus;
+    }
+    let status = await fetchBackendDriveStatus();
+    if (!status.ready && isAdminUser) {
+      const localToken = getDriveAccessToken();
+      if (localToken) {
+        await fetchDriveAccountEmail(localToken);
+        status = await fetchBackendDriveStatus();
+      }
+    }
+    setBackendDriveStatus(status);
+    if (status.ready) {
+      setDriveError('');
+    }
+    return status;
+  }, [isOfflineSession, isEffectivelyOnline, isAdminUser]);
+
   useEffect(() => {
     if (isOfflineSession || !auth.currentUser || !isEffectivelyOnline) {
       return;
     }
-    let active = true;
     const refreshStatus = () => {
-      void fetchBackendDriveStatus().then((status) => {
-        if (active) {
-          setBackendDriveStatus(status);
-          if (status.ready) setDriveError('');
-        }
-      });
+      void checkLiveBackendDriveStatus();
     };
     refreshStatus();
-    const interval = window.setInterval(refreshStatus, 30000);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
+    const interval = window.setInterval(refreshStatus, 20000);
+    window.addEventListener('focus', refreshStatus);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') refreshStatus();
     };
-  }, [uid, isOfflineSession, isEffectivelyOnline]);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshStatus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [uid, isOfflineSession, isEffectivelyOnline, checkLiveBackendDriveStatus]);
 
   useEffect(() => {
     if (isOfflineSession || !auth.currentUser) {
@@ -376,7 +397,22 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     }
     const items = await getQueuedActivities(uid);
     const queuedPlansList = getPendingPlans(uid);
-    if ((items.length === 0 || !centralDriveReady) && queuedPlansList.length === 0) {
+    if (items.length === 0 && queuedPlansList.length === 0) {
+      return;
+    }
+
+    let isDriveReadyNow = centralDriveReady;
+    if (items.length > 0 && !isDriveReadyNow) {
+      const freshStatus = await checkLiveBackendDriveStatus();
+      isDriveReadyNow = Boolean(mainDriveConfig?.folderId && freshStatus.ready);
+    }
+
+    if ((items.length === 0 || !isDriveReadyNow) && queuedPlansList.length === 0) {
+      if (items.length > 0) {
+        setSyncMessage(
+          `Central photo storage (${BOOTSTRAP_ADMIN_EMAIL}) backend relay is currently offline. Ask the Main Administrator to open Admin Portal → Drive Storage and click "Connect ${BOOTSTRAP_ADMIN_EMAIL}" (or configure the 24/7 Apps Script Bridge).`
+        );
+      }
       return;
     }
 
@@ -386,7 +422,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     let uploadedPlansCount = 0;
     let driveAuthBlocked = false;
 
-    if (items.length > 0 && centralDriveReady) {
+    if (items.length > 0 && isDriveReadyNow) {
       for (const item of items) {
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
           break;
@@ -521,11 +557,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
   const handleSubmitFieldWork = async (item: QueuedFieldActivity) => {
     const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
+    let isDriveReadyNow = centralDriveReady;
+    if (isEffectivelyOnline && liveOnline && auth.currentUser && !isDriveReadyNow) {
+      const freshStatus = await checkLiveBackendDriveStatus();
+      isDriveReadyNow = Boolean(mainDriveConfig?.folderId && freshStatus.ready);
+    }
     const canUploadNow =
       isEffectivelyOnline &&
       liveOnline &&
       Boolean(auth.currentUser) &&
-      centralDriveReady &&
+      isDriveReadyNow &&
       (workerProfile?.status === 'approved' || isAdminUser);
 
     if (canUploadNow) {
@@ -1165,8 +1206,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         disabled={
                           !isEffectivelyOnline ||
                           syncing ||
-                          queuedItems.length === 0 ||
-                          !centralDriveReady
+                          queuedItems.length === 0
                         }
                         onClick={syncPendingQueue}
                         className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"

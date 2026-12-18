@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   ExternalLink,
   FolderOpen,
@@ -73,15 +75,27 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
     ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
     connectedAtIso: null,
   });
+  const [copiedScript, setCopiedScript] = useState(false);
+
+  const refreshBackendStatus = () => {
+    void fetchBackendDriveStatus().then(setBackendStatus);
+  };
 
   useEffect(() => {
     const syncDrive = () => {
       setDriveConnected(Boolean(getDriveAccessToken()));
       setConnectedEmail(getConnectedDriveEmail());
-      void fetchBackendDriveStatus().then(setBackendStatus);
+      refreshBackendStatus();
     };
     syncDrive();
-    return subscribeDriveConnectionChange(syncDrive);
+    const unsub = subscribeDriveConnectionChange(syncDrive);
+    const interval = window.setInterval(refreshBackendStatus, 25000);
+    window.addEventListener('focus', refreshBackendStatus);
+    return () => {
+      unsub();
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refreshBackendStatus);
+    };
   }, []);
 
   useEffect(() => {
@@ -111,6 +125,8 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
       const res = await connectMainAccountDrive();
       setDriveConnected(true);
       setConnectedEmail(res.email);
+      const liveStatus = await fetchBackendDriveStatus();
+      setBackendStatus(liveStatus);
       if (
         res.email &&
         res.email.trim().toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
@@ -119,10 +135,15 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
           type: 'err',
           text: `Connected as ${res.email}, but central photo storage must use the Main Account (${BOOTSTRAP_ADMIN_EMAIL}). Please connect using ${BOOTSTRAP_ADMIN_EMAIL}.`,
         });
-      } else {
+      } else if (liveStatus.ready) {
         setFeedback({
           type: 'ok',
-          text: `Connected Main Account Google Drive (${res.email || BOOTSTRAP_ADMIN_EMAIL}). You can now initialize or update the central photo folder below.`,
+          text: `Backend relay is now ACTIVE for ${res.email || BOOTSTRAP_ADMIN_EMAIL}. Field workers can now upload and sync geotagged photos directly into your Google Drive.`,
+        });
+      } else {
+        setFeedback({
+          type: 'err',
+          text: `Connected locally as ${res.email || BOOTSTRAP_ADMIN_EMAIL}, but the backend relay did not confirm active status. Please retry connecting.`,
         });
       }
     } catch (err) {
@@ -162,13 +183,12 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
         sharingMode,
       });
 
+      const liveStatus = await fetchBackendDriveStatus();
+      setBackendStatus(liveStatus);
       setExistingFolderInput('');
       setFeedback({
         type: 'ok',
-        text:
-          sharingMode === 'approved_workers'
-            ? `Main Account Google Drive folder "${setup.folderName}" is linked in Firebase and shared with ${setup.sharedCount} approved worker account(s). All field photos will upload only to ${setup.ownerEmail}'s Drive.`
-            : `Main Account Google Drive folder "${setup.folderName}" is active and saved in Firebase. All field photos will upload only to ${setup.ownerEmail}'s Drive while Firebase stores only the photo links.`,
+        text: `Main Account Google Drive folder "${setup.folderName}" is linked in Firebase and the backend upload relay is ACTIVE. All approved field workers can now upload photos directly to ${setup.ownerEmail}'s Drive.`,
       });
     } catch (err) {
       setFeedback({
@@ -320,12 +340,40 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
 
       {/* Current Linked Folder Card */}
       {config && (
-        <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-3">
+        <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-4">
+          {!backendStatus.ready && (
+            <div className="rounded-xl bg-[#FEF9E7] border border-[#E9CA79] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 text-xs text-[#784905]">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-[#925808]" />
+                  Backend Upload Relay Is Currently Offline
+                </div>
+                <p className="leading-relaxed">
+                  Your central folder is saved in Firebase, but the temporary
+                  server Drive session cleared (after a server restart or 1-hour
+                  OAuth expiry). Workers will see &ldquo;Waiting for Main Account
+                  Drive Storage&rdquo; until you click{' '}
+                  <strong>Reactivate Relay Now</strong> (or configure the
+                  permanent 24/7 Apps Script Bridge below).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={() => void handleConnectMainDrive()}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${connecting ? 'animate-spin' : ''}`} />
+                {connecting ? 'Connecting...' : 'Reactivate Relay Now'}
+              </button>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="min-w-0 space-y-1">
               <div className="text-xs font-bold text-[#145318] flex items-center gap-1.5">
                 <FolderOpen className="w-4 h-4 text-[#166B1A]" />
-                Active Central Google Drive Folder
+                Linked Central Google Drive Folder
               </div>
               <div className="text-base font-bold text-[#0F1F14] truncate">
                 {config.folderName}
@@ -334,11 +382,17 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
                 Folder ID: {config.folderId} · Owner: {config.ownerEmail}
               </div>
               <div className="text-xs text-slate-600">
-                Upload Access:{' '}
-                <span className="font-semibold text-[#0F1F14]">
-                  {config.sharingMode === 'approved_workers'
-                    ? 'Explicitly Shared Approved Workers Only'
-                    : 'Shared Upload Folder (All Signed-In Field Workers)'}
+                Backend Relay:{' '}
+                <span
+                  className={`font-semibold ${
+                    backendStatus.ready ? 'text-[#145318]' : 'text-[#925808]'
+                  }`}
+                >
+                  {backendStatus.ready
+                    ? backendStatus.mode === 'webhook'
+                      ? 'Permanent 24/7 Apps Script Bridge Active'
+                      : 'Active Main Account Session (Uploads Live for All Workers)'
+                    : 'Offline — Click "Reactivate Relay Now" above'}
                 </span>
               </div>
             </div>
@@ -526,6 +580,52 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
             </button>
           </div>
         </form>
+      </section>
+
+      {/* Permanent 24/7 Main Account Upload Bridge Setup */}
+      <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-[#0F1F14]">
+              Permanent 24/7 Main-Account Upload Bridge (Survives Server Restarts)
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Browser Drive OAuth sessions expire after ~1 hour or when the server
+              restarts. For unattended 24/7 field worker uploads directly into{' '}
+              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span>&apos;s
+              Drive, deploy this 20-line Google Apps Script under{' '}
+              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> and
+              save its Web App URL &amp; secret in AI Studio{' '}
+              <strong>Settings → Secrets</strong> as{' '}
+              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
+                MAIN_DRIVE_UPLOAD_WEBHOOK_URL
+              </code>{' '}
+              and{' '}
+              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
+                MAIN_DRIVE_UPLOAD_SECRET
+              </code>
+              .
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const scriptCode = `const UPLOAD_SECRET = 'REPLACE_WITH_YOUR_SECRET';\nfunction doPost(e) {\n  const body = JSON.parse(e.postData.contents);\n  if (!body.secret || body.secret !== UPLOAD_SECRET) {\n    return ContentService.createTextOutput(JSON.stringify({ error: 'Unauthorized' })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const folder = DriveApp.getFolderById(body.folderId);\n  const bytes = Utilities.base64Decode(body.imageBase64);\n  const blob = Utilities.newBlob(bytes, body.mimeType || 'image/jpeg', body.fileName);\n  const file = folder.createFile(blob);\n  if (body.description) file.setDescription(body.description);\n  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n  return ContentService.createTextOutput(JSON.stringify({\n    fileId: file.getId(),\n    name: file.getName(),\n    webViewLink: file.getUrl()\n  })).setMimeType(ContentService.MimeType.JSON);\n}`;
+              void navigator.clipboard.writeText(scriptCode).then(() => {
+                setCopiedScript(true);
+                window.setTimeout(() => setCopiedScript(false), 3000);
+              });
+            }}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-[#F7F9F4] text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap shrink-0"
+          >
+            {copiedScript ? (
+              <Check className="w-3.5 h-3.5 text-[#166B1A]" />
+            ) : (
+              <Copy className="w-3.5 h-3.5 text-[#166B1A]" />
+            )}
+            {copiedScript ? 'Copied Apps Script' : 'Copy Apps Script Code'}
+          </button>
+        </div>
       </section>
 
       <BackupMigrationPanel />
