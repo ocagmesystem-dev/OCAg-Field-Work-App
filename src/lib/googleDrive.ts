@@ -43,6 +43,15 @@ export class MainDriveNotConfiguredError extends Error {
   }
 }
 
+class BackendHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'BackendHttpError';
+    this.status = status;
+  }
+}
+
 // Strictly in-memory OAuth access token cache for the Main Account ONLY (never persisted to storage)
 let cachedDriveAccessToken: string | null = null;
 let cachedDriveEmail: string | null = null;
@@ -158,7 +167,14 @@ async function callBackendDriveApi<T>(
           'Main Account Google Drive storage is currently offline on the backend.'
       );
     }
-    throw new Error(
+    if (res.status === 404 && !payload.error) {
+      throw new BackendHttpError(
+        404,
+        `Backend API endpoint (${path}) returned 404. If you are on a published/shared link, republish the app so the latest backend routes are deployed, or reload the live preview.`
+      );
+    }
+    throw new BackendHttpError(
+      res.status,
       payload.error || `Backend Google Drive request failed (${res.status}).`
     );
   }
@@ -190,16 +206,40 @@ export async function activateMainAccountDriveRelay(
   relayActive: boolean;
   connectedAtIso: string | null;
 }> {
-  const data = await callBackendDriveApi<{
+  let data: {
     ok?: boolean;
-    email?: string;
+    email?: string | null;
     relayActive?: boolean;
     connectedAtIso?: string | null;
-  }>('/api/drive/activate-relay', {
-    method: 'POST',
-    driveToken: accessToken,
-    firebaseIdToken,
-  });
+  };
+  try {
+    data = await callBackendDriveApi<{
+      ok?: boolean;
+      email?: string | null;
+      relayActive?: boolean;
+      connectedAtIso?: string | null;
+    }>('/api/drive/activate-relay', {
+      method: 'POST',
+      driveToken: accessToken,
+      firebaseIdToken,
+    });
+  } catch (err) {
+    if (err instanceof BackendHttpError && err.status === 404) {
+      // Compatibility fallback if the running server only exposes /api/drive/about
+      data = await callBackendDriveApi<{
+        email?: string | null;
+        displayName?: string | null;
+        relayActive?: boolean;
+        connectedAtIso?: string | null;
+      }>('/api/drive/about', {
+        method: 'GET',
+        driveToken: accessToken,
+        firebaseIdToken,
+      });
+    } else {
+      throw err;
+    }
+  }
   const email = (data?.email || '').trim();
   if (email && cachedDriveAccessToken === accessToken) {
     cachedDriveEmail = email;
