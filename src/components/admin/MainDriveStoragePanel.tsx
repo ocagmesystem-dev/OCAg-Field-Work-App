@@ -1,9 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
-  Copy,
   Database,
   ExternalLink,
   FolderOpen,
@@ -16,10 +14,8 @@ import {
 } from 'lucide-react';
 import {
   adminSaveMainDriveStorageConfig,
-  auth,
   BOOTSTRAP_ADMIN_EMAIL,
   connectMainAccountDrive,
-  FIRESTORE_RULES_CONSOLE_URL,
 } from '../../lib/firebase';
 import {
   BackendDriveStatus,
@@ -39,7 +35,6 @@ import {
   WorkerProfile,
 } from '../../types/fieldWork';
 import { GoogleDriveButton } from '../shared/GoogleDriveButton';
-import { BackupMigrationPanel } from './BackupMigrationPanel';
 
 interface MainDriveStoragePanelProps {
   adminEmail: string;
@@ -86,28 +81,6 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
     ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
     connectedAtIso: null,
   });
-  const [copiedScript, setCopiedScript] = useState(false);
-  const [rulesCopyStatus, setRulesCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
-
-  const handleCopyLatestRules = async () => {
-    setRulesCopyStatus('copying');
-    try {
-      const idToken = await auth.currentUser?.getIdToken(false);
-      if (!idToken) throw new Error('Sign in required');
-      const res = await fetch('/api/admin/firestore-rules', {
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      if (!res.ok) throw new Error('Unable to fetch firestore.rules');
-      const data = (await res.json()) as { rules?: string };
-      if (!data.rules) throw new Error('Empty rules payload');
-      await navigator.clipboard.writeText(data.rules);
-      setRulesCopyStatus('copied');
-      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
-    } catch {
-      setRulesCopyStatus('error');
-      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
-    }
-  };
 
   const refreshBackendStatus = () => {
     void fetchBackendDriveStatus().then(setBackendStatus);
@@ -725,110 +698,6 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
           </div>
         </form>
       </section>
-
-      {/* Permanent 24/7 Main Account Upload Bridge Setup */}
-      <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h3 className="text-sm font-bold text-[#0F1F14]">
-              Permanent 24/7 Main-Account Upload Bridge (Survives Server Restarts)
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Browser Drive OAuth sessions expire after ~1 hour or when the server
-              restarts. For unattended 24/7 field worker uploads directly into each
-              employee&apos;s designated subfolder inside{' '}
-              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span>&apos;s
-              Drive, deploy this Google Apps Script under{' '}
-              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> as a{' '}
-              <strong>Web App</strong> (<strong>Execute as: Me</strong>,{' '}
-              <strong>Who has access: Anyone</strong>) and set{' '}
-              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
-                MAIN_DRIVE_UPLOAD_WEBHOOK_URL
-              </code>{' '}
-              and{' '}
-              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
-                MAIN_DRIVE_UPLOAD_SECRET
-              </code>{' '}
-              in your hosting environment variables (such as Vercel Project Settings
-              → Environment Variables or AI Studio Settings → Secrets). If you
-              already deployed an earlier version, paste this updated code and
-              redeploy a <strong>New version</strong> so photos route into each
-              employee&apos;s subfolder.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              const scriptCode = `const UPLOAD_SECRET = 'REPLACE_WITH_YOUR_SECRET';\nfunction getOrCreateSubfolder(parentFolder, subfolderName) {\n  const clean = String(subfolderName || '').trim();\n  if (!clean) return parentFolder;\n  const existing = parentFolder.getFoldersByName(clean);\n  if (existing.hasNext()) return existing.next();\n  return parentFolder.createFolder(clean);\n}\nfunction doPost(e) {\n  const body = JSON.parse(e.postData.contents);\n  if (!body.secret || body.secret !== UPLOAD_SECRET) {\n    return ContentService.createTextOutput(JSON.stringify({ error: 'Unauthorized' })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const rootFolder = DriveApp.getFolderById(body.folderId);\n  if (body.action === 'ensure_folders' && Array.isArray(body.subfolderNames)) {\n    const folders = body.subfolderNames.map(function (name) {\n      const sub = getOrCreateSubfolder(rootFolder, name);\n      return { name: sub.getName(), folderId: sub.getId(), folderUrl: sub.getUrl() };\n    });\n    return ContentService.createTextOutput(JSON.stringify({ ok: true, folders: folders })).setMimeType(ContentService.MimeType.JSON);\n  }\n  const targetFolder = getOrCreateSubfolder(rootFolder, body.subfolderName);\n  const bytes = Utilities.base64Decode(body.imageBase64);\n  const blob = Utilities.newBlob(bytes, body.mimeType || 'image/jpeg', body.fileName);\n  const file = targetFolder.createFile(blob);\n  if (body.description) file.setDescription(body.description);\n  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);\n  return ContentService.createTextOutput(JSON.stringify({\n    fileId: file.getId(),\n    folderId: targetFolder.getId(),\n    folderName: targetFolder.getName(),\n    name: file.getName(),\n    webViewLink: file.getUrl()\n  })).setMimeType(ContentService.MimeType.JSON);\n}`;
-              void navigator.clipboard.writeText(scriptCode).then(() => {
-                setCopiedScript(true);
-                window.setTimeout(() => setCopiedScript(false), 3000);
-              });
-            }}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-[#F7F9F4] text-xs font-semibold text-[#145318] hover:bg-[#EFF7EF] whitespace-nowrap shrink-0"
-          >
-            {copiedScript ? (
-              <Check className="w-3.5 h-3.5 text-[#166B1A]" />
-            ) : (
-              <Copy className="w-3.5 h-3.5 text-[#166B1A]" />
-            )}
-            {copiedScript ? 'Copied Apps Script' : 'Copy Apps Script Code'}
-          </button>
-        </div>
-      </section>
-
-      {/* Firestore Security Rules Sync (Primary Main Account Only) */}
-      <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h3 className="text-sm font-bold text-[#0F1F14]">
-              Firestore Security Rules (Main Account Exclusive Governance)
-            </h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Publish the latest{' '}
-              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
-                firestore.rules
-              </code>{' '}
-              in your Firebase Console so only{' '}
-              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> can
-              grant or revoke administrator accounts, configure offices, and update
-              central Drive storage at the database level.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={rulesCopyStatus === 'copying'}
-              onClick={() => void handleCopyLatestRules()}
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-50 whitespace-nowrap"
-            >
-              {rulesCopyStatus === 'copied' ? (
-                <Check className="w-3.5 h-3.5 text-[#F0B418]" />
-              ) : (
-                <Copy className="w-3.5 h-3.5 text-[#F0B418]" />
-              )}
-              {rulesCopyStatus === 'copying'
-                ? 'Copying...'
-                : rulesCopyStatus === 'copied'
-                  ? 'Copied firestore.rules!'
-                  : rulesCopyStatus === 'error'
-                    ? 'Copy Failed'
-                    : 'Copy firestore.rules'}
-            </button>
-            <a
-              href={FIRESTORE_RULES_CONSOLE_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] whitespace-nowrap"
-            >
-              <ExternalLink className="w-3.5 h-3.5 text-[#166B1A]" />
-              Open Firebase Rules
-            </a>
-          </div>
-        </div>
-      </section>
-
-      <BackupMigrationPanel />
     </div>
   );
 };

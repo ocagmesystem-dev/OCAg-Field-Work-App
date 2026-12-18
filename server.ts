@@ -169,6 +169,91 @@ function escapeDriveQueryValue(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+function extractReadableRelayError(raw: string): string {
+  return raw
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 260);
+}
+
+async function callAppsScriptWebhook(
+  webhookUrl: string,
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; status: number; text: string; finalUrl: string }> {
+  let currentUrl = webhookUrl;
+  let cookies: string[] = [];
+
+  let response = await fetch(currentUrl, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/plain, */*',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const collectCookies = (res: globalThis.Response) => {
+    const getSetCookie = (
+      res.headers as unknown as { getSetCookie?: () => string[] }
+    ).getSetCookie;
+    const rawSetCookies =
+      typeof getSetCookie === 'function'
+        ? getSetCookie.call(res.headers)
+        : res.headers.get('set-cookie')
+          ? [res.headers.get('set-cookie') as string]
+          : [];
+    for (const entry of rawSetCookies) {
+      const pair = entry.split(';')[0]?.trim();
+      if (pair) cookies.push(pair);
+    }
+  };
+
+  for (let hop = 0; hop < 5; hop++) {
+    if (
+      response.status !== 301 &&
+      response.status !== 302 &&
+      response.status !== 303 &&
+      response.status !== 307 &&
+      response.status !== 308
+    ) {
+      break;
+    }
+    const location = response.headers.get('location');
+    if (!location) break;
+    collectCookies(response);
+    currentUrl = new URL(location, currentUrl).toString();
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+    };
+    if (cookies.length > 0) {
+      headers.Cookie = cookies.join('; ');
+    }
+    response = await fetch(currentUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers,
+    });
+  }
+
+  const text = await response.text().catch(() => '');
+  return {
+    ok: response.ok,
+    status: response.status,
+    text,
+    finalUrl: currentUrl,
+  };
+}
+
 function extractGoogleDriveToken(req: Request): string | null {
   const raw = req.headers['x-google-drive-token'];
   if (typeof raw !== 'string') return null;
@@ -1450,28 +1535,30 @@ export async function createApp(): Promise<{
 
       // Path 1: Permanent server-side Google Apps Script uploader owned by ocagmesystem@gmail.com (if configured)
       if (webhook) {
-        const hookRes = await fetch(webhook.url, {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'upload',
-            secret: webhook.secret,
-            folderId: targetFolderId,
-            subfolderName: employeeFolderName,
-            fileName,
-            mimeType: decoded.mimeType,
-            description,
-            imageBase64: decoded.base64,
-          }),
+        const hookRes = await callAppsScriptWebhook(webhook.url, {
+          action: 'upload',
+          secret: webhook.secret,
+          folderId: targetFolderId,
+          subfolderName: employeeFolderName,
+          fileName,
+          mimeType: decoded.mimeType,
+          description,
+          imageBase64: decoded.base64,
         });
         if (!hookRes.ok) {
+          const readableErr = extractReadableRelayError(hookRes.text);
+          console.error(
+            `Drive relay returned HTTP ${hookRes.status} (finalUrl ${hookRes.finalUrl}, folder ${targetFolderId}):`,
+            readableErr
+          );
           res.status(502).json({
-            error: `Central Google Drive upload relay returned ${hookRes.status}.`,
+            error: `Central Google Drive upload relay returned ${hookRes.status}.${
+              readableErr ? ` Relay said: ${readableErr}` : ''
+            }`,
           });
           return;
         }
-        const hookText = await hookRes.text().catch(() => '');
+        const hookText = hookRes.text;
         let hookData: {
           fileId?: string;
           folderId?: string;
@@ -1486,13 +1573,9 @@ export async function createApp(): Promise<{
           hookData = {};
         }
         if (!hookData.fileId || !isValidDriveId(hookData.fileId)) {
-          const snippet = hookText
-            .replace(/<[^>]*>/g, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 200);
+          const snippet = extractReadableRelayError(hookText);
           console.error(
-            `Drive relay did not return a file ID (HTTP ${hookRes.status}, folder ${targetFolderId}):`,
+            `Drive relay did not return a file ID (HTTP ${hookRes.status}, finalUrl ${hookRes.finalUrl}, folder ${targetFolderId}):`,
             snippet
           );
           res.status(502).json({
@@ -1744,19 +1827,14 @@ export async function createApp(): Promise<{
 
       const webhook = getConfiguredMainDriveWebhook();
       if (webhook) {
-        const hookRes = await fetch(webhook.url, {
-          method: 'POST',
-          redirect: 'follow',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'ensure_folders',
-            secret: webhook.secret,
-            folderId: targetFolderId,
-            subfolderNames,
-          }),
+        const hookRes = await callAppsScriptWebhook(webhook.url, {
+          action: 'ensure_folders',
+          secret: webhook.secret,
+          folderId: targetFolderId,
+          subfolderNames,
         });
         if (hookRes.ok) {
-          const hookText = await hookRes.text().catch(() => '');
+          const hookText = hookRes.text;
           try {
             const hookJson = JSON.parse(hookText) as {
               ok?: boolean;

@@ -524,10 +524,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
             const msg = err instanceof Error ? err.message : 'Upload failed';
             lastUploadError = msg;
             await updateQueuedActivityError(item.id, msg);
+            const lowerMsg = msg.toLowerCase();
             if (
-              msg.toLowerCase().includes('timeout') ||
-              msg.toLowerCase().includes('offline') ||
-              msg.toLowerCase().includes('unavailable')
+              lowerMsg.includes('timeout') ||
+              lowerMsg.includes('offline') ||
+              lowerMsg.includes('unavailable') ||
+              lowerMsg.includes('did not return a valid file id') ||
+              lowerMsg.includes('upload relay')
             ) {
               break;
             }
