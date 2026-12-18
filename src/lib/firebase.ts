@@ -18,6 +18,7 @@ import {
   getDocFromCache,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   getFirestore,
   initializeFirestore,
   limit,
@@ -1263,6 +1264,15 @@ export async function adminSaveMainDriveStorageConfig(input: {
 export interface FieldActivityUploadOutcome {
   recordSaved: boolean;
   photoUploaded: boolean;
+  driveFields?: {
+    hasPhoto: true;
+    photoStorage: 'google_drive';
+    driveFolderId?: string;
+    driveFileId: string;
+    driveFilePath: string;
+    driveWebViewLink: string;
+    driveImageUrl: string;
+  };
 }
 
 export async function uploadFieldActivityWithPhoto(
@@ -1373,7 +1383,27 @@ export async function uploadFieldActivityWithPhoto(
       existingActivity.photoStorage === 'google_drive' &&
       Boolean(existingActivity.driveFileId)
     ) {
-      return { recordSaved: true, photoUploaded: true };
+      return {
+        recordSaved: true,
+        photoUploaded: true,
+        driveFields: {
+          hasPhoto: true,
+          photoStorage: 'google_drive',
+          ...(existingActivity.driveFolderId
+            ? { driveFolderId: existingActivity.driveFolderId }
+            : {}),
+          driveFileId: existingActivity.driveFileId as string,
+          driveFilePath:
+            existingActivity.driveFilePath ||
+            `OCA Fieldwork Photos/${activity.id}.jpg`,
+          driveWebViewLink:
+            existingActivity.driveWebViewLink ||
+            `https://drive.google.com/file/d/${existingActivity.driveFileId}/view`,
+          driveImageUrl:
+            existingActivity.driveImageUrl ||
+            `https://drive.google.com/thumbnail?id=${existingActivity.driveFileId}&sz=w1600`,
+        },
+      };
     }
   } else {
     const pendingPayload: Record<string, unknown> = {
@@ -1530,37 +1560,81 @@ export async function uploadFieldActivityWithPhoto(
     driveResult.driveFilePath || `OCA Fieldwork Photos/${activity.id}.jpg`
   ).slice(0, 300);
 
-  const driveAttachPayload: Record<string, unknown> = {
+  const driveFields: NonNullable<FieldActivityUploadOutcome['driveFields']> = {
     hasPhoto: true,
     photoStorage: 'google_drive',
     driveFileId: driveResult.driveFileId,
     driveFilePath: safeFilePath,
     driveWebViewLink: safeWebViewLink,
     driveImageUrl: safeImageUrl,
+    ...(driveResult.driveFolderId &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFolderId)
+      ? { driveFolderId: driveResult.driveFolderId }
+      : {}),
+  };
+
+  // If the server already committed the Drive link to Firestore atomically after upload,
+  // skip the redundant client updateDoc round-trip!
+  if (driveResult.firestoreLinked === true) {
+    return { recordSaved: true, photoUploaded: true, driveFields };
+  }
+
+  const driveAttachPayload: Record<string, unknown> = {
+    ...driveFields,
     updatedAt: serverTimestamp(),
   };
-  if (
-    driveResult.driveFolderId &&
-    /^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFolderId)
-  ) {
-    driveAttachPayload.driveFolderId = driveResult.driveFolderId;
-  }
 
   try {
     await withTimeout(
       updateDoc(activityRef, driveAttachPayload),
-      12000,
+      25000,
       'Linking Google Drive photo to field activity'
     );
   } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.UPDATE,
-      `field_activities/${activity.id}`
-    );
+    const serverNote = driveResult.firestoreLinkError
+      ? ` (Server link: ${driveResult.firestoreLinkError})`
+      : '';
+    try {
+      handleFirestoreError(
+        error,
+        OperationType.UPDATE,
+        `field_activities/${activity.id}`
+      );
+    } catch (wrappedErr) {
+      const baseMsg =
+        wrappedErr instanceof Error
+          ? wrappedErr.message
+          : 'Failed to link Google Drive photo in Firestore.';
+      throw new Error(
+        `Photo reached Google Drive, but linking to Field Activities failed: ${baseMsg}${serverNote}`
+      );
+    }
   }
 
-  return { recordSaved: true, photoUploaded: true };
+  return { recordSaved: true, photoUploaded: true, driveFields };
+}
+
+export async function refreshWorkerActivitiesFromServer(
+  workerId: string
+): Promise<FieldActivity[]> {
+  const q = query(
+    collection(db, 'field_activities'),
+    where('workerId', '==', workerId),
+    limit(200)
+  );
+  const snap = await withTimeout(
+    getDocsFromServer(q),
+    12000,
+    'Refreshing field activities from Firestore'
+  );
+  const list = snap.docs.map((d) => d.data() as FieldActivity);
+  list.sort((a, b) =>
+    `${b.activityDate} ${b.timeLogged}`.localeCompare(
+      `${a.activityDate} ${a.timeLogged}`
+    )
+  );
+  saveCachedWorkerActivities(workerId, list);
+  return list;
 }
 
 export async function fetchActivityPhotoById(

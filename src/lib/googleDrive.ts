@@ -16,6 +16,8 @@ export interface DriveUploadResult {
   driveFilePath: string;
   driveWebViewLink: string;
   driveImageUrl: string;
+  firestoreLinked?: boolean;
+  firestoreLinkError?: string;
 }
 
 export interface BackendDriveStatus {

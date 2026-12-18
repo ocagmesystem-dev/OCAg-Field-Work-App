@@ -38,10 +38,12 @@ import {
   deleteFieldWorkPlan,
   enqueuePendingPlan,
   fetchMainDriveStorageConfig,
+  FieldActivityUploadOutcome,
   getPendingPlans,
   loadCachedMainDriveStorageConfig,
   loadCachedWorkerActivities,
   loadCachedWorkerPlans,
+  refreshWorkerActivitiesFromServer,
   removePendingPlan,
   saveCachedWorkerActivities,
   saveCachedWorkerPlans,
@@ -116,7 +118,7 @@ async function uploadWithTimeout(
   item: QueuedFieldActivity,
   mainDriveConfig?: DriveStorageConfig | null,
   options?: { skipDriveUpload?: boolean }
-): Promise<{ recordSaved: boolean; photoUploaded: boolean }> {
+): Promise<FieldActivityUploadOutcome> {
   return Promise.race([
     uploadFieldActivityWithPhoto(item, mainDriveConfig, options),
     new Promise<never>((_, reject) =>
@@ -193,6 +195,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   const [loadingActivities, setLoadingActivities] = useState(
     () => (uid ? loadCachedWorkerActivities(uid).length === 0 : true)
   );
+  const [refreshingCloud, setRefreshingCloud] = useState(false);
   const [activitySearch, setActivitySearch] = useState('');
 
   // Inspector & Calendar state
@@ -282,6 +285,51 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   useEffect(() => {
     refreshQueue();
   }, [refreshQueue]);
+
+  const applySyncedDriveFields = useCallback(
+    (
+      activityId: string,
+      driveFields?: FieldActivityUploadOutcome['driveFields']
+    ) => {
+      if (!driveFields) return;
+      setCloudActivities((prev) => {
+        const next = prev.map((a) =>
+          a.id === activityId ? { ...a, ...driveFields } : a
+        );
+        saveCachedWorkerActivities(uid, next);
+        return next;
+      });
+    },
+    [uid]
+  );
+
+  const handleRefreshCloudActivities = useCallback(async () => {
+    if (!uid || isOfflineSession || !auth.currentUser || refreshingCloud) return;
+    setRefreshingCloud(true);
+    try {
+      await setFirestoreNetworkEnabled(true);
+      const fresh = await refreshWorkerActivitiesFromServer(auth.currentUser.uid);
+      setCloudActivities(fresh);
+    } catch (err) {
+      setSyncMessage(
+        err instanceof Error
+          ? err.message
+          : 'Unable to refresh field activities from the server.'
+      );
+    } finally {
+      setRefreshingCloud(false);
+    }
+  }, [uid, isOfflineSession, refreshingCloud]);
+
+  const unlinkedPendingDriveCount = useMemo(() => {
+    const queuedIds = new Set(queuedItems.map((q) => q.id));
+    return cloudActivities.filter(
+      (a) =>
+        a.photoStorage === 'pending_drive' &&
+        !a.driveWebViewLink &&
+        !queuedIds.has(a.id)
+    ).length;
+  }, [cloudActivities, queuedItems]);
 
   // Only clear a queued activity once its Firestore record BOTH exists AND has the Google Drive photo linked.
   // Never delete a queued photo if the record is still `pending_drive`!
@@ -512,6 +560,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               { skipDriveUpload: !isDriveReadyNow }
             );
             if (outcome.photoUploaded) {
+              applySyncedDriveFields(item.id, outcome.driveFields);
               await removeQueuedActivity(item.id);
               uploadedCount++;
             } else if (outcome.recordSaved) {
@@ -629,6 +678,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     uid,
     refreshQueue,
     checkLiveBackendDriveStatus,
+    applySyncedDriveFields,
   ]);
 
   useEffect(() => {
@@ -717,6 +767,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
         });
         recordWasSaved = outcome.recordSaved;
         if (outcome.photoUploaded) {
+          applySyncedDriveFields(item.id, outcome.driveFields);
           setSyncMessage(
             `Record saved in Field Activities and photo uploaded to your Google Drive folder (${
               activeDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
@@ -1418,10 +1469,40 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                   )}
 
                   {queuedItems.length === 0 ? (
-                    <div className="p-4 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] text-xs text-[#145318] flex items-center gap-2.5">
-                      <CloudUpload className="w-4 h-4 text-[#166B1A] shrink-0" />
-                      All field activities are synchronized with Google Drive and Firebase.
-                    </div>
+                    unlinkedPendingDriveCount > 0 ? (
+                      <div className="p-4 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] text-xs text-[#784905] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <CloudOff className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
+                          <span>
+                            {unlinkedPendingDriveCount} saved{' '}
+                            {unlinkedPendingDriveCount === 1
+                              ? 'activity is'
+                              : 'activities are'}{' '}
+                            still marked <strong>Photo Pending</strong> in Firestore
+                            with no local queued copy. If the photo is already in Google
+                            Drive, tap Refresh to pull the latest status from the cloud.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!isEffectivelyOnline || refreshingCloud}
+                          onClick={() => void handleRefreshCloudActivities()}
+                          className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[#E9CA79] bg-white text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              refreshingCloud ? 'animate-spin' : ''
+                            }`}
+                          />
+                          {refreshingCloud ? 'Refreshing...' : 'Refresh from Cloud'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="p-4 rounded-xl bg-[#EFF7EF] border border-[#BBD9BC] text-xs text-[#145318] flex items-center gap-2.5">
+                        <CloudUpload className="w-4 h-4 text-[#166B1A] shrink-0" />
+                        All field activities are synchronized with Google Drive and Firebase.
+                      </div>
+                    )
                   ) : (
                     <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
                       {queuedItems.map((item) => {
@@ -1490,13 +1571,29 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         Real-time synchronized field reports stored in Firestore.
                       </p>
                     </div>
-                    <input
-                      type="text"
-                      value={activitySearch}
-                      onChange={(e) => setActivitySearch(e.target.value)}
-                      placeholder="Filter by barangay, date, or activity..."
-                      className="min-h-[40px] w-full sm:w-64 rounded-xl border border-[#CBDAC7] px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
-                    />
+                    <div className="flex items-center gap-2 w-full sm:w-auto">
+                      <input
+                        type="text"
+                        value={activitySearch}
+                        onChange={(e) => setActivitySearch(e.target.value)}
+                        placeholder="Filter by barangay, date, or activity..."
+                        className="min-h-[40px] flex-1 sm:w-64 rounded-xl border border-[#CBDAC7] px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!isEffectivelyOnline || refreshingCloud}
+                        onClick={() => void handleRefreshCloudActivities()}
+                        title="Refresh latest field activities from Firestore"
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-[#CBDAC7] bg-white text-[#145318] hover:bg-[#EFF7EF] disabled:opacity-40 shrink-0"
+                        aria-label="Refresh field activities"
+                      >
+                        <RefreshCw
+                          className={`w-4 h-4 ${
+                            refreshingCloud ? 'animate-spin' : ''
+                          }`}
+                        />
+                      </button>
+                    </div>
                   </div>
 
                   {loadingActivities ? (

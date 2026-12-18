@@ -503,6 +503,110 @@ function getFirestoreDocumentUrl(collectionPath: string, docId: string): string 
   )}/documents/${collectionPath}/${encodeURIComponent(docId)}`;
 }
 
+async function linkDrivePhotoToFirestoreActivity(params: {
+  idToken: string;
+  activityId: string;
+  driveFolderId: string;
+  driveFileId: string;
+  driveFilePath: string;
+  driveWebViewLink: string;
+  driveImageUrl: string;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents:commit`;
+  const documentName = `projects/${firebaseConfig.projectId}/databases/${databaseId}/documents/field_activities/${params.activityId}`;
+
+  const safePath = (
+    params.driveFilePath.trim().length >= 2
+      ? params.driveFilePath.trim()
+      : `${DEFAULT_DRIVE_FOLDER_NAME}/${params.activityId}.jpg`
+  ).slice(0, 300);
+  const safeViewLink = (
+    params.driveWebViewLink.startsWith('https://drive.google.com/')
+      ? params.driveWebViewLink
+      : `https://drive.google.com/file/d/${params.driveFileId}/view`
+  ).slice(0, 500);
+  const safeImageUrl = (
+    /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//.test(
+      params.driveImageUrl
+    )
+      ? params.driveImageUrl
+      : `https://drive.google.com/thumbnail?id=${params.driveFileId}&sz=w1600`
+  ).slice(0, 500);
+
+  const fields: Record<string, { booleanValue?: boolean; stringValue?: string }> = {
+    hasPhoto: { booleanValue: true },
+    photoStorage: { stringValue: 'google_drive' },
+    driveFileId: { stringValue: params.driveFileId },
+    driveFilePath: { stringValue: safePath },
+    driveWebViewLink: { stringValue: safeViewLink },
+    driveImageUrl: { stringValue: safeImageUrl },
+  };
+  const fieldPaths = [
+    'hasPhoto',
+    'photoStorage',
+    'driveFileId',
+    'driveFilePath',
+    'driveWebViewLink',
+    'driveImageUrl',
+  ];
+  if (isValidDriveId(params.driveFolderId)) {
+    fields.driveFolderId = { stringValue: params.driveFolderId };
+    fieldPaths.push('driveFolderId');
+  }
+
+  try {
+    const res = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: documentName,
+              fields,
+            },
+            updateMask: { fieldPaths },
+            updateTransforms: [
+              {
+                fieldPath: 'updatedAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      const snippet = detail.replace(/\s+/g, ' ').trim().slice(0, 260);
+      console.error(
+        `Failed to link Drive photo to field_activities/${params.activityId} (HTTP ${res.status}):`,
+        snippet
+      );
+      return {
+        ok: false,
+        error: `Firestore link failed (HTTP ${res.status})${
+          snippet ? `: ${snippet}` : ''
+        }`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error(
+      `Network error linking Drive photo to field_activities/${params.activityId}:`,
+      msg
+    );
+    return { ok: false, error: `Firestore link network error: ${msg}` };
+  }
+}
+
 async function verifyFirebaseAdmin(
   req: Request
 ): Promise<
@@ -1550,6 +1654,7 @@ export async function createApp(): Promise<{
           driveImageUrl:
             savedFields.driveImageUrl?.stringValue ||
             `https://drive.google.com/thumbnail?id=${existingDriveFileId}&sz=w1600`,
+          firestoreLinked: true,
         });
         return;
       }
@@ -1682,16 +1787,32 @@ export async function createApp(): Promise<{
               300
             )
           : `${folderName}/${hookData.name || fileName}`.slice(0, 300);
+        const driveWebViewLink = (
+          hookData.webViewLink &&
+          hookData.webViewLink.startsWith('https://drive.google.com/')
+            ? hookData.webViewLink
+            : `https://drive.google.com/file/d/${driveFileId}/view`
+        ).slice(0, 500);
+        const driveImageUrl = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
+
+        const linkResult = await linkDrivePhotoToFirestoreActivity({
+          idToken: userVerification.user.idToken,
+          activityId: body.activityId,
+          driveFolderId: resolvedFolderId,
+          driveFileId,
+          driveFilePath,
+          driveWebViewLink,
+          driveImageUrl,
+        });
+
         res.json({
           driveFolderId: resolvedFolderId,
           driveFileId,
           driveFilePath,
-          driveWebViewLink:
-            hookData.webViewLink &&
-            hookData.webViewLink.startsWith('https://drive.google.com/')
-              ? hookData.webViewLink
-              : `https://drive.google.com/file/d/${driveFileId}/view`,
-          driveImageUrl: `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`,
+          driveWebViewLink,
+          driveImageUrl,
+          firestoreLinked: linkResult.ok,
+          ...(!linkResult.ok ? { firestoreLinkError: linkResult.error } : {}),
         });
         return;
       }
@@ -1825,15 +1946,26 @@ export async function createApp(): Promise<{
       }
 
       const driveFileId = uploaded.id;
-      const driveWebViewLink =
+      const driveWebViewLink = (
         uploaded.webViewLink &&
         uploaded.webViewLink.startsWith('https://drive.google.com/')
           ? uploaded.webViewLink
-          : `https://drive.google.com/file/d/${driveFileId}/view`;
+          : `https://drive.google.com/file/d/${driveFileId}/view`
+      ).slice(0, 500);
       const driveImageUrl = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
       const driveFilePath = `${folderName}/${uploadSubfolderName}/${
         uploaded.name || fileName
       }`.slice(0, 300);
+
+      const linkResult = await linkDrivePhotoToFirestoreActivity({
+        idToken: userVerification.user.idToken,
+        activityId: body.activityId,
+        driveFolderId: uploadParentFolderId,
+        driveFileId,
+        driveFilePath,
+        driveWebViewLink,
+        driveImageUrl,
+      });
 
       res.json({
         driveFolderId: uploadParentFolderId,
@@ -1841,6 +1973,8 @@ export async function createApp(): Promise<{
         driveFilePath,
         driveWebViewLink,
         driveImageUrl,
+        firestoreLinked: linkResult.ok,
+        ...(!linkResult.ok ? { firestoreLinkError: linkResult.error } : {}),
       });
     } catch {
       res.status(500).json({
