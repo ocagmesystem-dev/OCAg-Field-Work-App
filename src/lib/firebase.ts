@@ -22,7 +22,6 @@ import {
   initializeFirestore,
   limit,
   onSnapshot,
-  orderBy,
   persistentLocalCache,
   persistentMultipleTabManager,
   query,
@@ -63,6 +62,7 @@ import {
   MainDriveNotConfiguredError,
   requestSeparateDriveAccountToken,
   setDriveAccessToken,
+  setFirebaseIdTokenProvider,
   setupMainAccountDriveFolder,
   uploadFieldPhotoToDrive,
 } from './googleDrive';
@@ -274,6 +274,15 @@ export const db = (() => {
 })();
 export const auth = getAuth(app);
 
+setFirebaseIdTokenProvider(async () => {
+  if (!auth.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken(false);
+  } catch {
+    return null;
+  }
+});
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -442,11 +451,10 @@ export async function testConnection(): Promise<void> {
 
 export const PENDING_PORTAL_STORAGE_KEY = 'oca_pending_portal_v1';
 
+// Normal app sign-in requests ONLY basic Google identity (never Google Drive scopes),
+// so field workers never see Google Drive permission warnings.
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
-for (const scope of GOOGLE_DRIVE_SCOPES) {
-  googleProvider.addScope(scope);
-}
 
 function captureGoogleDriveCredential(
   result: Awaited<ReturnType<typeof signInWithPopup>> | null
@@ -454,9 +462,15 @@ function captureGoogleDriveCredential(
   if (!result) return null;
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
-    setDriveAccessToken(credential.accessToken, result.user?.email || null);
-    void fetchDriveAccountEmail(credential.accessToken);
-    return credential.accessToken;
+    const signedInEmail = (result.user?.email || '').trim().toLowerCase();
+    if (signedInEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+      setDriveAccessToken(credential.accessToken, result.user?.email || null);
+      void result.user
+        .getIdToken(false)
+        .then((idToken) => fetchDriveAccountEmail(credential.accessToken!, idToken))
+        .catch(() => undefined);
+      return credential.accessToken;
+    }
   }
   return null;
 }
@@ -1237,13 +1251,17 @@ export async function fetchWorkerActivitiesForMonth(
     const q = query(
       collection(db, path),
       where('workerId', '==', workerId),
-      where('activityDate', '>=', start),
-      where('activityDate', '<=', end),
-      orderBy('activityDate', 'asc'),
-      limit(200)
+      limit(500)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as FieldActivity);
+    return snap.docs
+      .map((d) => d.data() as FieldActivity)
+      .filter((a) => a.activityDate >= start && a.activityDate <= end)
+      .sort((a, b) =>
+        `${a.activityDate} ${a.timeLogged}`.localeCompare(
+          `${b.activityDate} ${b.timeLogged}`
+        )
+      );
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }

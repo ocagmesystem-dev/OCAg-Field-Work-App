@@ -516,7 +516,6 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
 
     const loadMapsConfig = async () => {
       setLoadingMapsConfig(true);
-      const envApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 
       try {
         const currentUser = auth.currentUser;
@@ -545,13 +544,13 @@ export const MaasinPhotoMap: React.FC<MaasinPhotoMapProps> = ({
           }
         }
       } catch {
-        // Static/GitHub Pages hosts do not serve /api/maps/config; fall back cleanly.
+        // Fall back to offline/Leaflet map view when backend Maps key is unavailable.
       } finally {
         window.clearTimeout(timeoutId);
       }
 
       if (active) {
-        setMapsApiKey(envApiKey || null);
+        setMapsApiKey(null);
         setLoadingMapsConfig(false);
       }
     };

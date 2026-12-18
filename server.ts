@@ -11,6 +11,12 @@ interface FirebaseAppletConfig {
   firestoreDatabaseId?: string;
 }
 
+interface VerifiedUserContext {
+  uid: string;
+  email: string;
+  idToken: string;
+}
+
 interface VerifiedAdminContext {
   uid: string;
   email: string;
@@ -26,12 +32,19 @@ interface IdentityLookupResponse {
   }>;
 }
 
+interface MainDriveRelaySession {
+  accessToken: string;
+  ownerEmail: string;
+  connectedAtIso: string;
+}
+
 const PORT = Number(process.env.PORT) || 3000;
 const BOOTSTRAP_ADMIN_EMAIL = (
   process.env.BOOTSTRAP_ADMIN_EMAIL || 'ocagmesystem@gmail.com'
 )
   .trim()
   .toLowerCase();
+const DEFAULT_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
 const configPath = path.resolve(
   import.meta.dirname,
@@ -51,8 +64,34 @@ const MAIN_ADMIN_EMAILS = new Set([
   'ehmcentuna19@gmail.com',
 ]);
 
+// Strictly in-memory Main Account Google Drive relay session (never written to disk or DB).
+// Populated ONLY when the verified Main Admin connects ocagmesystem@gmail.com's Google Drive.
+let mainAccountDriveRelay: MainDriveRelaySession | null = null;
+
+function getConfiguredMainDriveWebhook(): {
+  url: string;
+  secret: string;
+} | null {
+  const rawUrl = (process.env.MAIN_DRIVE_UPLOAD_WEBHOOK_URL || '').trim();
+  const secret = (process.env.MAIN_DRIVE_UPLOAD_SECRET || '').trim();
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === 'https:' &&
+      parsed.hostname === 'script.google.com' &&
+      parsed.pathname.startsWith('/macros/s/')
+    ) {
+      return { url: parsed.toString(), secret };
+    }
+  } catch {
+    // Ignore invalid webhook URL
+  }
+  return null;
+}
+
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 90;
+const RATE_LIMIT_MAX_REQUESTS = 120;
 const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
 
 function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
@@ -91,14 +130,210 @@ function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
-async function verifyFirebaseAdmin(
+function isValidDriveId(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    id.length >= 1 &&
+    id.length <= 128 &&
+    /^[a-zA-Z0-9_-]+$/.test(id)
+  );
+}
+
+function parseDriveFolderIdServer(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const urlMatch = trimmed.match(/\/folders\/([a-zA-Z0-9_-]{8,128})/);
+  if (urlMatch?.[1]) {
+    return urlMatch[1];
+  }
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{8,128})/);
+  if (idParamMatch?.[1]) {
+    return idParamMatch[1];
+  }
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+function sanitizeFileSegmentServer(value: string): string {
+  return (
+    value
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 40) || 'Maasin'
+  );
+}
+
+function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function extractGoogleDriveToken(req: Request): string | null {
+  const raw = req.headers['x-google-drive-token'];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 20 || trimmed.length > 4096) return null;
+  if (/[\r\n\s]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function decodeDataUrlImage(
+  dataUrl: string
+): { buffer: Buffer; mimeType: string; base64: string } | null {
+  const match = dataUrl.match(
+    /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i
+  );
+  if (!match) return null;
+  const mimeType =
+    match[1].toLowerCase() === 'image/jpg'
+      ? 'image/jpeg'
+      : match[1].toLowerCase();
+  const base64 = match[2];
+  const buffer = Buffer.from(base64, 'base64');
+  if (buffer.length === 0 || buffer.length > 4 * 1024 * 1024) {
+    return null;
+  }
+  return { buffer, mimeType, base64 };
+}
+
+function normalizeEmailList(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const unique = new Set<string>();
+  for (const item of input) {
+    if (typeof item !== 'string') continue;
+    const email = item.trim().toLowerCase();
+    if (
+      email.length >= 5 &&
+      email.length <= 150 &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
+    ) {
+      unique.add(email);
+      if (unique.size >= 200) break;
+    }
+  }
+  return Array.from(unique);
+}
+
+async function fetchDriveAboutServer(
+  driveToken: string
+): Promise<
+  | { ok: true; email: string | null; displayName: string | null }
+  | { ok: false; status: number; driveAuthExpired: boolean }
+> {
+  const res = await fetch(
+    'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)',
+    {
+      headers: {
+        Authorization: `Bearer ${driveToken}`,
+      },
+    }
+  );
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, status: res.status, driveAuthExpired: true };
+  }
+  if (!res.ok) {
+    return { ok: false, status: res.status, driveAuthExpired: false };
+  }
+  const data = (await res.json()) as {
+    user?: { emailAddress?: string; displayName?: string };
+  };
+  return {
+    ok: true,
+    email: data?.user?.emailAddress?.trim() || null,
+    displayName: data?.user?.displayName?.trim() || null,
+  };
+}
+
+async function verifyAndCacheMainAccountDriveToken(
+  driveToken: string
+): Promise<
+  | { ok: true; email: string }
+  | { ok: false; status: number; error: string; driveAuthExpired: boolean }
+> {
+  const about = await fetchDriveAboutServer(driveToken);
+  if (!about.ok || !about.email) {
+    return {
+      ok: false,
+      status: 401,
+      error: `Unable to verify the connected Google Drive account. Please reconnect using ${BOOTSTRAP_ADMIN_EMAIL}.`,
+      driveAuthExpired: true,
+    };
+  }
+  const activeEmail = about.email.trim().toLowerCase();
+  if (activeEmail !== BOOTSTRAP_ADMIN_EMAIL) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Connected Google Drive account is ${activeEmail}, but all geotagged photos must be stored exclusively in the Main Account (${BOOTSTRAP_ADMIN_EMAIL}). Please connect using ${BOOTSTRAP_ADMIN_EMAIL}.`,
+      driveAuthExpired: false,
+    };
+  }
+  mainAccountDriveRelay = {
+    accessToken: driveToken,
+    ownerEmail: activeEmail,
+    connectedAtIso: new Date().toISOString(),
+  };
+  return { ok: true, email: activeEmail };
+}
+
+async function shareDriveFolderWithEmailsServer(
+  driveToken: string,
+  folderId: string,
+  emails: string[]
+): Promise<{ shared: number; failed: number; authExpired: boolean }> {
+  let shared = 0;
+  let failed = 0;
+
+  for (const emailAddress of emails) {
+    try {
+      const res = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          folderId
+        )}/permissions?sendNotificationEmail=false&supportsAllDrives=true`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${driveToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            role: 'writer',
+            type: 'user',
+            emailAddress,
+          }),
+        }
+      );
+      if (res.status === 401) {
+        return { shared, failed, authExpired: true };
+      }
+      if (res.ok) {
+        shared += 1;
+      } else {
+        failed += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+  }
+
+  return { shared, failed, authExpired: false };
+}
+
+async function verifyFirebaseUser(
   req: Request
 ): Promise<
-  { ok: true; admin: VerifiedAdminContext } | { ok: false; status: number; error: string }
+  | { ok: true; user: VerifiedUserContext }
+  | { ok: false; status: number; error: string }
 > {
   const authHeader = req.headers.authorization;
   if (typeof authHeader !== 'string' || !authHeader.startsWith('Bearer ')) {
-    return { ok: false, status: 401, error: 'Missing Authorization Bearer token.' };
+    return {
+      ok: false,
+      status: 401,
+      error: 'Missing Authorization Bearer token.',
+    };
   }
 
   const idToken = authHeader.slice('Bearer '.length).trim();
@@ -111,13 +346,15 @@ async function verifyFirebaseAdmin(
   )}`;
 
   const requestReferer =
-    (typeof req.headers.referer === 'string' && req.headers.referer.startsWith('http')
+    typeof req.headers.referer === 'string' &&
+    req.headers.referer.startsWith('http')
       ? req.headers.referer
-      : typeof req.headers.origin === 'string' && req.headers.origin.startsWith('http')
+      : typeof req.headers.origin === 'string' &&
+          req.headers.origin.startsWith('http')
         ? `${req.headers.origin}/`
         : (process.env.APP_URL || '').trim()
           ? `${(process.env.APP_URL || '').trim().replace(/\/+$/, '')}/`
-          : `https://${firebaseConfig.projectId}.firebaseapp.com/`);
+          : `https://${firebaseConfig.projectId}.firebaseapp.com/`;
 
   const authRes = await fetch(lookupUrl, {
     method: 'POST',
@@ -144,22 +381,46 @@ async function verifyFirebaseAdmin(
     return { ok: false, status: 403, error: 'Verified email address required.' };
   }
 
-  const normalizedEmail = user.email.trim().toLowerCase();
-  if (MAIN_ADMIN_EMAILS.has(normalizedEmail)) {
-    return {
-      ok: true,
-      admin: { uid: user.localId, email: normalizedEmail, isMainAdmin: true },
-    };
-  }
+  return {
+    ok: true,
+    user: {
+      uid: user.localId,
+      email: user.email.trim().toLowerCase(),
+      idToken,
+    },
+  };
+}
 
+function getFirestoreDocumentUrl(collectionPath: string, docId: string): string {
   const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-  const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     firebaseConfig.projectId
   )}/databases/${encodeURIComponent(
     databaseId
-  )}/documents/admins/${encodeURIComponent(user.localId)}`;
+  )}/documents/${collectionPath}/${encodeURIComponent(docId)}`;
+}
 
-  const adminCheckRes = await fetch(adminDocUrl, {
+async function verifyFirebaseAdmin(
+  req: Request
+): Promise<
+  | { ok: true; admin: VerifiedAdminContext; idToken: string }
+  | { ok: false; status: number; error: string }
+> {
+  const userVerification = await verifyFirebaseUser(req);
+  if (!userVerification.ok) {
+    return userVerification;
+  }
+
+  const { uid, email: normalizedEmail, idToken } = userVerification.user;
+  if (MAIN_ADMIN_EMAILS.has(normalizedEmail)) {
+    return {
+      ok: true,
+      admin: { uid, email: normalizedEmail, isMainAdmin: true },
+      idToken,
+    };
+  }
+
+  const adminCheckRes = await fetch(getFirestoreDocumentUrl('admins', uid), {
     method: 'GET',
     headers: { Authorization: `Bearer ${idToken}` },
   });
@@ -180,11 +441,92 @@ async function verifyFirebaseAdmin(
   return {
     ok: true,
     admin: {
-      uid: user.localId,
+      uid,
       email: normalizedEmail,
       isMainAdmin: roleVal !== 'office_admin',
     },
+    idToken,
   };
+}
+
+async function verifyAuthorizedUploader(
+  user: VerifiedUserContext
+): Promise<{ ok: true; isMainAdmin: boolean } | { ok: false; error: string }> {
+  if (MAIN_ADMIN_EMAILS.has(user.email)) {
+    return { ok: true, isMainAdmin: true };
+  }
+
+  // Check if user is an admin
+  const adminRes = await fetch(getFirestoreDocumentUrl('admins', user.uid), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${user.idToken}` },
+  });
+  if (adminRes.ok) {
+    const adminJson = (await adminRes.json()) as {
+      fields?: { role?: { stringValue?: string } };
+    };
+    const roleVal = adminJson.fields?.role?.stringValue || 'main';
+    return { ok: true, isMainAdmin: roleVal !== 'office_admin' };
+  }
+
+  // Otherwise require an approved worker profile
+  const workerRes = await fetch(getFirestoreDocumentUrl('workers', user.uid), {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${user.idToken}` },
+  });
+  if (!workerRes.ok) {
+    return {
+      ok: false,
+      error: 'Only approved field workers and administrators can upload field photos.',
+    };
+  }
+  const workerJson = (await workerRes.json()) as {
+    fields?: { status?: { stringValue?: string } };
+  };
+  if (workerJson.fields?.status?.stringValue !== 'approved') {
+    return {
+      ok: false,
+      error: 'Your field worker account must be approved before uploading photos.',
+    };
+  }
+  return { ok: true, isMainAdmin: false };
+}
+
+async function fetchStoredDriveConfigFromFirestore(
+  idToken: string
+): Promise<{
+  folderId: string;
+  folderName: string;
+  ownerEmail: string;
+} | null> {
+  try {
+    const res = await fetch(
+      getFirestoreDocumentUrl('app_settings', 'drive_storage'),
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}` },
+      }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      fields?: {
+        folderId?: { stringValue?: string };
+        folderName?: { stringValue?: string };
+        ownerEmail?: { stringValue?: string };
+      };
+    };
+    const folderId = json.fields?.folderId?.stringValue || '';
+    if (!isValidDriveId(folderId)) return null;
+    return {
+      folderId,
+      folderName:
+        json.fields?.folderName?.stringValue || DEFAULT_DRIVE_FOLDER_NAME,
+      ownerEmail:
+        json.fields?.ownerEmail?.stringValue || BOOTSTRAP_ADMIN_EMAIL,
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function startServer(): Promise<void> {
@@ -253,6 +595,8 @@ async function startServer(): Promise<void> {
   });
 
   app.use('/api', apiRateLimiter);
+  app.use('/api/drive/upload-photo', express.json({ limit: '6mb' }));
+  app.use('/api', express.json({ limit: '512kb' }));
 
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -281,6 +625,801 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Central Main-Account-Only Google Drive Backend Routes:
+  // ONLY the Main Account (ocagmesystem@gmail.com) connects Google Drive.
+  // Field workers NEVER authenticate with Google Drive — they send photos to the backend
+  // with their Firebase Auth token and the backend uploads strictly to ocagmesystem@gmail.com's Drive.
+
+  app.get('/api/drive/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const userVerification = await verifyFirebaseUser(req);
+      if (!userVerification.ok) {
+        res
+          .status(userVerification.status)
+          .json({ error: userVerification.error });
+        return;
+      }
+
+      const webhook = getConfiguredMainDriveWebhook();
+      if (webhook) {
+        res.json({
+          ready: true,
+          mode: 'webhook',
+          ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
+          connectedAtIso: null,
+        });
+        return;
+      }
+
+      if (mainAccountDriveRelay) {
+        res.json({
+          ready: true,
+          mode: 'main_session',
+          ownerEmail: mainAccountDriveRelay.ownerEmail,
+          connectedAtIso: mainAccountDriveRelay.connectedAtIso,
+        });
+        return;
+      }
+
+      res.json({
+        ready: false,
+        mode: 'disconnected',
+        ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
+        connectedAtIso: null,
+      });
+    } catch {
+      res
+        .status(500)
+        .json({ error: 'Unable to check central Google Drive status.' });
+    }
+  });
+
+  app.get('/api/drive/about', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res.status(403).json({
+          error: `Only the Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) can connect central Google Drive storage.`,
+        });
+        return;
+      }
+
+      const driveToken = extractGoogleDriveToken(req);
+      if (!driveToken) {
+        res.status(401).json({
+          error: 'Google Drive access token is missing.',
+          driveAuthExpired: true,
+        });
+        return;
+      }
+
+      const about = await fetchDriveAboutServer(driveToken);
+      if (!about.ok) {
+        res.status(about.driveAuthExpired ? 401 : 502).json({
+          error: about.driveAuthExpired
+            ? 'Your Google Drive session expired. Please reconnect Google Drive.'
+            : `Google Drive account check failed (${about.status}).`,
+          driveAuthExpired: about.driveAuthExpired,
+        });
+        return;
+      }
+
+      const normalized = (about.email || '').trim().toLowerCase();
+      if (normalized === BOOTSTRAP_ADMIN_EMAIL) {
+        mainAccountDriveRelay = {
+          accessToken: driveToken,
+          ownerEmail: normalized,
+          connectedAtIso: new Date().toISOString(),
+        };
+      }
+
+      res.json({
+        email: about.email,
+        displayName: about.displayName,
+        relayActive: normalized === BOOTSTRAP_ADMIN_EMAIL,
+      });
+    } catch {
+      res
+        .status(500)
+        .json({ error: 'Unable to verify Google Drive account on backend.' });
+    }
+  });
+
+  app.post('/api/drive/setup-folder', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res
+          .status(403)
+          .json({ error: 'Main Administrator access is required.' });
+        return;
+      }
+
+      const driveToken =
+        extractGoogleDriveToken(req) || mainAccountDriveRelay?.accessToken || null;
+      if (!driveToken) {
+        res.status(401).json({
+          error: `Connect the Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) first.`,
+          driveAuthExpired: true,
+        });
+        return;
+      }
+
+      const mainCheck = await verifyAndCacheMainAccountDriveToken(driveToken);
+      if (!mainCheck.ok) {
+        if (mainCheck.driveAuthExpired) {
+          mainAccountDriveRelay = null;
+        }
+        res.status(mainCheck.status).json({
+          error: mainCheck.error,
+          driveAuthExpired: mainCheck.driveAuthExpired,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        expectedMainEmail?: unknown;
+        folderName?: unknown;
+        existingFolderIdOrUrl?: unknown;
+        sharingMode?: unknown;
+        approvedWorkerEmails?: unknown;
+      };
+
+      const sharingMode =
+        body.sharingMode === 'approved_workers'
+          ? 'approved_workers'
+          : 'anyone_writer';
+      const expectedEmail = BOOTSTRAP_ADMIN_EMAIL;
+      const activeEmail = mainCheck.email;
+
+      const desiredName =
+        (typeof body.folderName === 'string'
+          ? body.folderName.trim().slice(0, 150)
+          : '') || DEFAULT_DRIVE_FOLDER_NAME;
+
+      let folderId = '';
+      let resolvedFolderName = desiredName;
+
+      const existingInput =
+        typeof body.existingFolderIdOrUrl === 'string'
+          ? body.existingFolderIdOrUrl.trim()
+          : '';
+
+      if (existingInput) {
+        const parsedId = parseDriveFolderIdServer(existingInput);
+        if (!parsedId) {
+          res.status(400).json({
+            error:
+              'Enter a valid Google Drive folder URL (https://drive.google.com/drive/folders/...) or folder ID.',
+          });
+          return;
+        }
+
+        const inspectRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+            parsedId
+          )}?fields=id,name,mimeType,trashed,owners(emailAddress)&supportsAllDrives=true`,
+          {
+            headers: {
+              Authorization: `Bearer ${driveToken}`,
+            },
+          }
+        );
+
+        if (inspectRes.status === 401) {
+          mainAccountDriveRelay = null;
+          res.status(401).json({
+            error:
+              'Your Google Drive session expired. Please reconnect the Main Account Google Drive.',
+            driveAuthExpired: true,
+          });
+          return;
+        }
+        if (!inspectRes.ok) {
+          res.status(400).json({
+            error: `Could not access that Google Drive folder (${inspectRes.status}). Make sure it exists in ${expectedEmail}'s Google Drive.`,
+          });
+          return;
+        }
+
+        const info = (await inspectRes.json()) as {
+          id?: string;
+          name?: string;
+          mimeType?: string;
+          trashed?: boolean;
+          owners?: Array<{ emailAddress?: string }>;
+        };
+
+        if (
+          !info.id ||
+          info.trashed ||
+          info.mimeType !== 'application/vnd.google-apps.folder'
+        ) {
+          res.status(400).json({
+            error: 'The provided Google Drive link is not an active folder.',
+          });
+          return;
+        }
+
+        const ownedByMain = (info.owners || []).some(
+          (o) => (o.emailAddress || '').trim().toLowerCase() === expectedEmail
+        );
+        if (!ownedByMain) {
+          res.status(403).json({
+            error: `That folder is not owned by the Main Account (${expectedEmail}). Select a folder inside ${expectedEmail}'s Google Drive.`,
+          });
+          return;
+        }
+
+        folderId = info.id;
+        resolvedFolderName = (info.name || desiredName).slice(0, 150);
+      } else {
+        const escapedName = escapeDriveQueryValue(desiredName);
+        const query = `name='${escapedName}' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'me' in owners`;
+        const searchUrl = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
+          query
+        )}&fields=files(id,name)&spaces=drive&pageSize=5`;
+
+        const searchRes = await fetch(searchUrl, {
+          headers: {
+            Authorization: `Bearer ${driveToken}`,
+          },
+        });
+
+        if (searchRes.status === 401) {
+          mainAccountDriveRelay = null;
+          res.status(401).json({
+            error:
+              'Your Google Drive session expired. Please reconnect the Main Account Google Drive.',
+            driveAuthExpired: true,
+          });
+          return;
+        }
+        if (!searchRes.ok) {
+          const errText = await searchRes.text().catch(() => '');
+          res.status(502).json({
+            error: `Google Drive folder lookup failed (${searchRes.status})${
+              errText ? `: ${errText.slice(0, 120)}` : ''
+            }`,
+          });
+          return;
+        }
+
+        const searchJson = (await searchRes.json()) as {
+          files?: Array<{ id?: string; name?: string }>;
+        };
+
+        if (searchJson.files?.[0]?.id) {
+          folderId = searchJson.files[0].id;
+          resolvedFolderName = (searchJson.files[0].name || desiredName).slice(
+            0,
+            150
+          );
+        } else {
+          const createRes = await fetch(
+            'https://www.googleapis.com/drive/v3/files?fields=id,name',
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${driveToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                name: desiredName,
+                mimeType: 'application/vnd.google-apps.folder',
+                description: `Central Main Account (${expectedEmail}) field photo storage for Office of the City Agriculturist Fieldwork APP.`,
+              }),
+            }
+          );
+
+          if (createRes.status === 401) {
+            mainAccountDriveRelay = null;
+            res.status(401).json({
+              error:
+                'Your Google Drive session expired. Please reconnect the Main Account Google Drive.',
+              driveAuthExpired: true,
+            });
+            return;
+          }
+          if (!createRes.ok) {
+            const errText = await createRes.text().catch(() => '');
+            res.status(502).json({
+              error: `Could not create "${desiredName}" folder in ${expectedEmail}'s Google Drive (${createRes.status})${
+                errText ? `: ${errText.slice(0, 120)}` : ''
+              }`,
+            });
+            return;
+          }
+
+          const created = (await createRes.json()) as {
+            id?: string;
+            name?: string;
+          };
+          if (!created.id) {
+            res.status(502).json({
+              error: 'Google Drive did not return a folder ID.',
+            });
+            return;
+          }
+          folderId = created.id;
+          resolvedFolderName = (created.name || desiredName).slice(0, 150);
+        }
+      }
+
+      let sharedCount = 0;
+      let failedShareCount = 0;
+
+      if (sharingMode === 'approved_workers') {
+        const workerEmails = normalizeEmailList(body.approvedWorkerEmails).filter(
+          (e) => e !== expectedEmail
+        );
+        if (workerEmails.length > 0) {
+          const shareResult = await shareDriveFolderWithEmailsServer(
+            driveToken,
+            folderId,
+            workerEmails
+          );
+          if (shareResult.authExpired) {
+            mainAccountDriveRelay = null;
+            res.status(401).json({
+              error:
+                'Your Google Drive session expired. Reconnect the Main Account Google Drive and try again.',
+              driveAuthExpired: true,
+            });
+            return;
+          }
+          sharedCount = shareResult.shared;
+          failedShareCount = shareResult.failed;
+        }
+      }
+
+      res.json({
+        ownerEmail: activeEmail,
+        folderId,
+        folderName: resolvedFolderName,
+        folderUrl: `https://drive.google.com/drive/folders/${folderId}`,
+        sharedCount,
+        failedShareCount,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Failed to configure Main Account Google Drive folder on backend.',
+      });
+    }
+  });
+
+  app.post('/api/drive/share-folder', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res
+          .status(403)
+          .json({ error: 'Main Administrator access is required.' });
+        return;
+      }
+
+      const driveToken =
+        extractGoogleDriveToken(req) || mainAccountDriveRelay?.accessToken || null;
+      if (!driveToken) {
+        res.status(401).json({
+          error:
+            'Connect the Main Account Google Drive before sharing folder access.',
+          driveAuthExpired: true,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        folderId?: unknown;
+        workerEmails?: unknown;
+      };
+      if (!isValidDriveId(body.folderId)) {
+        res.status(400).json({ error: 'Valid Google Drive folderId is required.' });
+        return;
+      }
+
+      const emails = normalizeEmailList(body.workerEmails);
+      const shareResult = await shareDriveFolderWithEmailsServer(
+        driveToken,
+        body.folderId,
+        emails
+      );
+
+      if (shareResult.authExpired) {
+        mainAccountDriveRelay = null;
+        res.status(401).json({
+          error:
+            'Your Google Drive session expired. Reconnect the Main Account Google Drive and try again.',
+          driveAuthExpired: true,
+        });
+        return;
+      }
+
+      res.json({
+        shared: shareResult.shared,
+        failed: shareResult.failed,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to share Google Drive folder from backend.',
+      });
+    }
+  });
+
+  app.post('/api/drive/upload-photo', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const userVerification = await verifyFirebaseUser(req);
+      if (!userVerification.ok) {
+        res
+          .status(userVerification.status)
+          .json({ error: userVerification.error });
+        return;
+      }
+
+      const uploaderCheck = await verifyAuthorizedUploader(userVerification.user);
+      if (!uploaderCheck.ok) {
+        res.status(403).json({ error: uploaderCheck.error });
+        return;
+      }
+
+      // If Main Admin sent a fresh Drive token, verify it belongs to BOOTSTRAP_ADMIN_EMAIL and refresh server relay
+      const headerDriveToken = extractGoogleDriveToken(req);
+      if (headerDriveToken && uploaderCheck.isMainAdmin) {
+        const mainCheck =
+          await verifyAndCacheMainAccountDriveToken(headerDriveToken);
+        if (!mainCheck.ok) {
+          res.status(mainCheck.status).json({
+            error: mainCheck.error,
+            driveAuthExpired: mainCheck.driveAuthExpired,
+          });
+          return;
+        }
+      }
+
+      const body = (req.body || {}) as {
+        folderId?: unknown;
+        folderName?: unknown;
+        ownerEmail?: unknown;
+        activityId?: unknown;
+        barangay?: unknown;
+        activityType?: unknown;
+        activityDate?: unknown;
+        timeLogged?: unknown;
+        workerName?: unknown;
+        employeeId?: unknown;
+        latitude?: unknown;
+        longitude?: unknown;
+        imageData?: unknown;
+      };
+
+      // Resolve authoritative central folder from Firestore app_settings/drive_storage
+      const storedConfig = await fetchStoredDriveConfigFromFirestore(
+        userVerification.user.idToken
+      );
+      const targetFolderId =
+        storedConfig?.folderId ||
+        (uploaderCheck.isMainAdmin && isValidDriveId(body.folderId)
+          ? body.folderId
+          : '');
+      const folderName =
+        storedConfig?.folderName ||
+        (typeof body.folderName === 'string'
+          ? body.folderName.trim().slice(0, 150)
+          : '') ||
+        DEFAULT_DRIVE_FOLDER_NAME;
+
+      if (!isValidDriveId(targetFolderId)) {
+        res.status(503).json({
+          error: `Main Account Google Drive storage (${BOOTSTRAP_ADMIN_EMAIL}) has not been initialized yet. Ask the Main Administrator to set up the central folder in Admin Portal → Drive Storage.`,
+          mainDriveNotConfigured: true,
+        });
+        return;
+      }
+
+      if (!isValidDriveId(body.activityId)) {
+        res.status(400).json({ error: 'Valid activityId is required.' });
+        return;
+      }
+      if (typeof body.imageData !== 'string') {
+        res.status(400).json({ error: 'Photo data is required.' });
+        return;
+      }
+
+      const decoded = decodeDataUrlImage(body.imageData);
+      if (!decoded) {
+        res.status(400).json({
+          error: 'Photo must be a valid base64 JPEG/PNG/WebP image under 4MB.',
+        });
+        return;
+      }
+
+      const barangay =
+        typeof body.barangay === 'string'
+          ? body.barangay.trim().slice(0, 80)
+          : 'Maasin';
+      const activityType =
+        typeof body.activityType === 'string'
+          ? body.activityType.trim().slice(0, 80)
+          : 'Field Activity';
+      const activityDate =
+        typeof body.activityDate === 'string' &&
+        /^\d{4}-\d{2}-\d{2}$/.test(body.activityDate)
+          ? body.activityDate
+          : new Date().toISOString().slice(0, 10);
+      const timeLogged =
+        typeof body.timeLogged === 'string'
+          ? body.timeLogged.replace(/[^0-9]/g, '').slice(0, 4) || '0000'
+          : '0000';
+      const workerName =
+        typeof body.workerName === 'string'
+          ? body.workerName.trim().slice(0, 100)
+          : userVerification.user.email;
+      const employeeId =
+        typeof body.employeeId === 'string'
+          ? body.employeeId.trim().slice(0, 40)
+          : 'OCA';
+      const latitude =
+        typeof body.latitude === 'number' && Number.isFinite(body.latitude)
+          ? body.latitude
+          : 0;
+      const longitude =
+        typeof body.longitude === 'number' && Number.isFinite(body.longitude)
+          ? body.longitude
+          : 0;
+
+      const barangaySlug = sanitizeFileSegmentServer(barangay);
+      const fileName = `OCA_${barangaySlug}_${activityDate}_${timeLogged}_${body.activityId}.jpg`;
+      const description = `Brgy. ${barangay} | ${activityType} | ${workerName} (${employeeId}) | GPS ${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
+
+      // Path 1: Permanent server-side Google Apps Script uploader owned by ocagmesystem@gmail.com (if configured)
+      const webhook = getConfiguredMainDriveWebhook();
+      if (webhook && !mainAccountDriveRelay) {
+        const hookRes = await fetch(webhook.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            secret: webhook.secret,
+            folderId: targetFolderId,
+            fileName,
+            mimeType: decoded.mimeType,
+            description,
+            imageBase64: decoded.base64,
+          }),
+        });
+        if (!hookRes.ok) {
+          res.status(502).json({
+            error: `Central Google Drive upload relay returned ${hookRes.status}.`,
+          });
+          return;
+        }
+        const hookData = (await hookRes.json()) as {
+          fileId?: string;
+          name?: string;
+          webViewLink?: string;
+          error?: string;
+        };
+        if (!hookData.fileId || !isValidDriveId(hookData.fileId)) {
+          res.status(502).json({
+            error:
+              hookData.error ||
+              'Central Google Drive upload relay did not return a valid file ID.',
+          });
+          return;
+        }
+        const driveFileId = hookData.fileId;
+        res.json({
+          driveFolderId: targetFolderId,
+          driveFileId,
+          driveFilePath: `${folderName}/${hookData.name || fileName}`,
+          driveWebViewLink:
+            hookData.webViewLink &&
+            hookData.webViewLink.startsWith('https://drive.google.com/')
+              ? hookData.webViewLink
+              : `https://drive.google.com/file/d/${driveFileId}/view`,
+          driveImageUrl: `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`,
+        });
+        return;
+      }
+
+      // Path 2: Active Main Account (ocagmesystem@gmail.com) Drive relay token held in backend memory
+      const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
+      if (!mainDriveToken) {
+        res.status(503).json({
+          error: `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) is not connected on the backend yet. Ask the Main Administrator to connect Google Drive in Admin Portal → Drive Storage. Your photo is safely saved in the offline queue.`,
+          driveAuthExpired: uploaderCheck.isMainAdmin,
+          mainDriveOffline: true,
+        });
+        return;
+      }
+
+      const metadata = {
+        name: fileName,
+        parents: [targetFolderId],
+        mimeType: decoded.mimeType,
+        description,
+      };
+
+      const boundary = `oca_srv_boundary_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 10)}`;
+      const preamble = Buffer.from(
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
+          metadata
+        )}\r\n--${boundary}\r\nContent-Type: ${decoded.mimeType}\r\n\r\n`,
+        'utf8'
+      );
+      const closing = Buffer.from(`\r\n--${boundary}--`, 'utf8');
+      const multipartBody = Buffer.concat([preamble, decoded.buffer, closing]);
+
+      const uploadRes = await fetch(
+        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name,webViewLink,webContentLink,thumbnailLink',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${mainDriveToken}`,
+            'Content-Type': `multipart/related; boundary=${boundary}`,
+          },
+          body: multipartBody,
+        }
+      );
+
+      if (uploadRes.status === 401) {
+        mainAccountDriveRelay = null;
+        res.status(503).json({
+          error: `Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) session expired. Ask the Main Administrator to reconnect Google Drive in Admin Portal → Drive Storage.`,
+          driveAuthExpired: uploaderCheck.isMainAdmin,
+          mainDriveOffline: true,
+        });
+        return;
+      }
+
+      if (uploadRes.status === 403 || uploadRes.status === 404) {
+        res.status(uploadRes.status).json({
+          error: `Unable to upload into ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive folder ("${folderName}"). Ask the Main Administrator to verify the folder in Admin Portal → Drive Storage. (${uploadRes.status})`,
+        });
+        return;
+      }
+
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        res.status(502).json({
+          error: `Google Drive photo upload failed (${uploadRes.status})${
+            errText ? `: ${errText.slice(0, 140)}` : ''
+          }`,
+        });
+        return;
+      }
+
+      const uploaded = (await uploadRes.json()) as {
+        id?: string;
+        name?: string;
+        webViewLink?: string;
+      };
+      if (!uploaded.id || !isValidDriveId(uploaded.id)) {
+        res.status(502).json({
+          error: 'Google Drive upload completed without returning a file ID.',
+        });
+        return;
+      }
+
+      // Grant anyone-with-link read-only permission so Admins can inspect the photo via the Firestore link
+      try {
+        await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+            uploaded.id
+          )}/permissions?supportsAllDrives=true`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${mainDriveToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              role: 'reader',
+              type: 'anyone',
+            }),
+          }
+        );
+      } catch {
+        // Non-fatal if domain restricts anyone-with-link sharing
+      }
+
+      const driveFileId = uploaded.id;
+      const driveWebViewLink =
+        uploaded.webViewLink &&
+        uploaded.webViewLink.startsWith('https://drive.google.com/')
+          ? uploaded.webViewLink
+          : `https://drive.google.com/file/d/${driveFileId}/view`;
+      const driveImageUrl = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
+      const driveFilePath = `${folderName}/${uploaded.name || fileName}`;
+
+      res.json({
+        driveFolderId: targetFolderId,
+        driveFileId,
+        driveFilePath,
+        driveWebViewLink,
+        driveImageUrl,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to upload field photo to Main Account Google Drive via backend.',
+      });
+    }
+  });
+
+  app.delete('/api/drive/files/:fileId', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+
+      const headerDriveToken = extractGoogleDriveToken(req);
+      if (headerDriveToken && verification.admin.isMainAdmin) {
+        const mainCheck =
+          await verifyAndCacheMainAccountDriveToken(headerDriveToken);
+        if (!mainCheck.ok && mainCheck.driveAuthExpired) {
+          mainAccountDriveRelay = null;
+        }
+      }
+
+      const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
+      if (!mainDriveToken) {
+        res.json({ deleted: false });
+        return;
+      }
+
+      const { fileId } = req.params;
+      if (!isValidDriveId(fileId)) {
+        res.status(400).json({ error: 'Invalid Google Drive fileId.' });
+        return;
+      }
+
+      const deleteRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+          fileId
+        )}?supportsAllDrives=true`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${mainDriveToken}`,
+          },
+        }
+      );
+
+      if (deleteRes.status === 401) {
+        mainAccountDriveRelay = null;
+        res.json({ deleted: false });
+        return;
+      }
+
+      res.json({ deleted: deleteRes.ok || deleteRes.status === 404 });
+    } catch {
+      res
+        .status(500)
+        .json({ error: 'Unable to delete Google Drive file via backend.' });
+    }
+  });
+
   app.get('/api/admin/bundled-backup/meta', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -290,7 +1429,9 @@ async function startServer(): Promise<void> {
         return;
       }
       if (!verification.admin.isMainAdmin) {
-        res.status(403).json({ error: 'Main Administrator access is required.' });
+        res
+          .status(403)
+          .json({ error: 'Main Administrator access is required.' });
         return;
       }
       if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
@@ -329,7 +1470,9 @@ async function startServer(): Promise<void> {
         return;
       }
       if (!verification.admin.isMainAdmin) {
-        res.status(403).json({ error: 'Main Administrator access is required.' });
+        res
+          .status(403)
+          .json({ error: 'Main Administrator access is required.' });
         return;
       }
       if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
@@ -352,7 +1495,9 @@ async function startServer(): Promise<void> {
         return;
       }
       if (!verification.admin.isMainAdmin) {
-        res.status(403).json({ error: 'Main Administrator access is required.' });
+        res
+          .status(403)
+          .json({ error: 'Main Administrator access is required.' });
         return;
       }
       const rulesPath = path.resolve(import.meta.dirname, 'firestore.rules');

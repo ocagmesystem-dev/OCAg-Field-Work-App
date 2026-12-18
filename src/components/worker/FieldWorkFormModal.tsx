@@ -35,17 +35,8 @@ import {
   validatePhotoFile,
 } from '../../lib/cameraGps';
 import { formatPlanTimeRange } from '../../lib/dtrUtils';
-import {
-  BOOTSTRAP_ADMIN_EMAIL,
-  connectCurrentAccountDrive,
-  connectMainAccountDrive,
-} from '../../lib/firebase';
-import {
-  getConnectedDriveEmail,
-  getDriveAccessToken,
-  GOOGLE_DRIVE_FOLDER_NAME,
-  subscribeDriveConnectionChange,
-} from '../../lib/googleDrive';
+import { BOOTSTRAP_ADMIN_EMAIL } from '../../lib/firebase';
+import { GOOGLE_DRIVE_FOLDER_NAME } from '../../lib/googleDrive';
 import {
   DriveStorageConfig,
   PendingFieldWorkPlan,
@@ -53,13 +44,13 @@ import {
   WorkerProfile,
 } from '../../types/fieldWork';
 import { DisplayFieldWorkPlan } from '../shared/FieldWorkPlanCalendar';
-import { GoogleDriveButton } from '../shared/GoogleDriveButton';
 
 interface FieldWorkFormModalProps {
   worker: WorkerProfile;
   isOnline: boolean;
   plans?: DisplayFieldWorkPlan[];
   mainDriveConfig?: DriveStorageConfig | null;
+  centralDriveReady?: boolean;
   onClose: () => void;
   onSubmitActivity: (activity: QueuedFieldActivity) => Promise<void>;
   onUpdatePlan?: (
@@ -97,48 +88,13 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
   isOnline,
   plans = [],
   mainDriveConfig = null,
+  centralDriveReady = false,
   onClose,
   onSubmitActivity,
   onUpdatePlan,
   onCreatePlan,
 }) => {
   const todayStr = useMemo(() => formatLocalActivityDate(new Date()), []);
-  const [driveConnected, setDriveConnected] = useState(() =>
-    Boolean(getDriveAccessToken())
-  );
-  const [driveEmail, setDriveEmail] = useState<string | null>(() =>
-    getConnectedDriveEmail()
-  );
-  const [connectingDrive, setConnectingDrive] = useState(false);
-  const [driveConnectError, setDriveConnectError] = useState('');
-
-  useEffect(() => {
-    const syncDrive = () => {
-      setDriveConnected(Boolean(getDriveAccessToken()));
-      setDriveEmail(getConnectedDriveEmail());
-    };
-    syncDrive();
-    return subscribeDriveConnectionChange(syncDrive);
-  }, []);
-
-  const handleConnectDriveInModal = async (mode: 'current' | 'main') => {
-    setConnectingDrive(true);
-    setDriveConnectError('');
-    try {
-      const res =
-        mode === 'main'
-          ? await connectMainAccountDrive()
-          : await connectCurrentAccountDrive();
-      setDriveConnected(true);
-      setDriveEmail(res.email);
-    } catch (err) {
-      setDriveConnectError(
-        err instanceof Error ? err.message : 'Unable to connect Google Drive.'
-      );
-    } finally {
-      setConnectingDrive(false);
-    }
-  };
 
   const sortedPlans = useMemo(() => {
     const todays = plans.filter((p) => p.planDate === todayStr);
@@ -1097,56 +1053,29 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
           {/* Main Account Google Drive Photo Storage Status */}
           {isOnline && (
             <div
-              className={`rounded-xl border p-3.5 text-xs space-y-2 ${
-                driveConnected && mainDriveConfig
+              className={`rounded-xl border p-3.5 text-xs space-y-1 ${
+                centralDriveReady
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
                   : 'bg-amber-50 border-amber-200 text-amber-950'
               }`}
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="space-y-0.5">
-                  <div className="font-semibold flex items-center gap-1.5">
-                    <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                    {!mainDriveConfig
-                      ? 'Main Account Google Drive Folder Setup Pending'
-                      : driveConnected
-                        ? `Main Account Google Drive Ready (${driveEmail || 'Connected'})`
-                        : 'Connect Google Drive for Instant Upload'}
-                  </div>
-                  <p className="text-[11px] opacity-90">
-                    {!mainDriveConfig
-                      ? `Photos store only in ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive folder (links only in Firebase). Ask the Main Admin to initialize Drive Storage, or submit now to queue safely offline.`
-                      : driveConnected
-                        ? `Photo uploads directly to ${mainDriveConfig.ownerEmail}'s "${mainDriveConfig.folderName || GOOGLE_DRIVE_FOLDER_NAME}" folder; only the link is stored in Firebase.`
-                        : `Connect Google Drive to upload directly to ${mainDriveConfig.ownerEmail}'s "${mainDriveConfig.folderName || GOOGLE_DRIVE_FOLDER_NAME}" folder, or submit to queue locally.`}
-                  </p>
-                </div>
+              <div className="font-semibold flex items-center gap-1.5">
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                {centralDriveReady
+                  ? `Central Main-Account Photo Storage Ready (${
+                      mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+                    })`
+                  : 'Central Main-Account Photo Storage Pending Activation'}
               </div>
-              {!driveConnected && (
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  <GoogleDriveButton
-                    label={connectingDrive ? 'Connecting...' : 'Connect Google Drive'}
-                    disabled={connectingDrive}
-                    onClick={() => void handleConnectDriveInModal('current')}
-                  />
-                  {worker.email.trim().toLowerCase() !==
-                    BOOTSTRAP_ADMIN_EMAIL.toLowerCase() && (
-                    <button
-                      type="button"
-                      disabled={connectingDrive}
-                      onClick={() => void handleConnectDriveInModal('main')}
-                      className="min-h-[38px] px-3 py-1.5 rounded-full border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100/60"
-                    >
-                      Connect Main Account Drive
-                    </button>
-                  )}
-                </div>
-              )}
-              {driveConnectError && (
-                <div className="text-[11px] text-red-700 font-medium">
-                  {driveConnectError}
-                </div>
-              )}
+              <p className="text-[11px] opacity-90">
+                {centralDriveReady
+                  ? `Photo uploads directly via the backend into ${
+                      mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
+                    }'s "${
+                      mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME
+                    }" folder; only the link is stored in Firebase.`
+                  : `All photos store exclusively in ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive. Submit now to queue safely offline—your photo will auto-upload once the Main Admin activates central storage.`}
+              </p>
             </div>
           )}
 

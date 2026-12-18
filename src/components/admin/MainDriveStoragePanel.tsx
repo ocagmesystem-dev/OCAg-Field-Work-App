@@ -17,6 +17,8 @@ import {
   connectMainAccountDrive,
 } from '../../lib/firebase';
 import {
+  BackendDriveStatus,
+  fetchBackendDriveStatus,
   getConnectedDriveEmail,
   getDriveAccessToken,
   GOOGLE_DRIVE_FOLDER_NAME,
@@ -65,10 +67,18 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
     text: string;
   } | null>(null);
 
+  const [backendStatus, setBackendStatus] = useState<BackendDriveStatus>({
+    ready: false,
+    mode: 'disconnected',
+    ownerEmail: BOOTSTRAP_ADMIN_EMAIL,
+    connectedAtIso: null,
+  });
+
   useEffect(() => {
     const syncDrive = () => {
       setDriveConnected(Boolean(getDriveAccessToken()));
       setConnectedEmail(getConnectedDriveEmail());
+      void fetchBackendDriveStatus().then(setBackendStatus);
     };
     syncDrive();
     return subscribeDriveConnectionChange(syncDrive);
@@ -228,29 +238,36 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
               Centralized Field Photo Storage ({BOOTSTRAP_ADMIN_EMAIL})
             </h2>
             <p className="text-xs text-slate-700 max-w-2xl leading-relaxed">
-              Every field photo captured by workers is uploaded exclusively to a single
-              central folder inside the Main Account&apos;s Google Drive (
+              Every geotagged field photo captured by any worker is uploaded through
+              the backend exclusively into{' '}
               <span className="font-semibold text-[#0C3B1A]">
                 {BOOTSTRAP_ADMIN_EMAIL}
               </span>
-              ). Firebase Firestore enforces link-only storage — photo files are never
-              saved inside the database, only the Google Drive URL and GPS metadata.
+              &apos;s Google Drive. Field workers never connect their own Google Drive
+              or see Drive permission prompts—Firebase Firestore stores only the
+              Google Drive photo link and GPS metadata.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <span
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border ${
-                config
+                config && backendStatus.ready
                   ? 'bg-[#EFF7EF] text-[#145318] border-[#BBD9BC]'
                   : 'bg-[#FEF9E7] text-[#784905] border-[#E9CA79]'
               }`}
             >
-              {config ? (
+              {config && backendStatus.ready ? (
                 <CheckCircle2 className="w-3.5 h-3.5 text-[#166B1A]" />
               ) : (
                 <AlertTriangle className="w-3.5 h-3.5 text-[#925808]" />
               )}
-              {config ? 'Central Drive Folder Active' : 'Setup Required'}
+              {config && backendStatus.ready
+                ? backendStatus.mode === 'webhook'
+                  ? '24/7 Main Account Relay Active'
+                  : 'Backend Relay Active'
+                : config
+                  ? 'Connect Main Account to Activate Relay'
+                  : 'Setup Required'}
             </span>
           </div>
         </div>
