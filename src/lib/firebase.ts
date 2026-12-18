@@ -53,6 +53,7 @@ import {
   WorkerStatus,
 } from '../types/fieldWork';
 import {
+  activateMainAccountDriveRelay,
   clearDriveAccessToken,
   deleteDriveFileIfAccessible,
   fetchDriveAccountEmail,
@@ -68,6 +69,10 @@ import {
 } from './googleDrive';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
+const BOOTSTRAP_MAIN_ADMIN_EMAILS = new Set([
+  BOOTSTRAP_ADMIN_EMAIL.toLowerCase(),
+  'ehmcentuna19@gmail.com',
+]);
 
 const SESSION_CACHE_KEY = 'oca_cached_session_v1';
 const ACTIVITIES_CACHE_PREFIX = 'oca_cached_activities_v1_';
@@ -516,9 +521,7 @@ export function formatFirebaseAuthError(err: unknown): string {
 }
 
 export async function signInWithGoogle() {
-  const result = await signInWithPopup(auth, googleProvider);
-  captureGoogleDriveCredential(result);
-  return result;
+  return signInWithPopup(auth, googleProvider);
 }
 
 export async function signInWithGoogleRedirect(
@@ -548,7 +551,6 @@ export async function consumeGoogleRedirectResult(): Promise<{
 
   const result = await getRedirectResult(auth);
   if (result?.user) {
-    captureGoogleDriveCredential(result);
     try {
       sessionStorage.removeItem(PENDING_PORTAL_STORAGE_KEY);
     } catch {
@@ -560,14 +562,15 @@ export async function consumeGoogleRedirectResult(): Promise<{
 }
 
 export async function switchGoogleAccount() {
-  const result = await signInWithPopup(auth, googleProvider);
-  captureGoogleDriveCredential(result);
-  return result;
+  clearDriveAccessToken();
+  return signInWithPopup(auth, googleProvider);
 }
 
 export async function connectCurrentAccountDrive(): Promise<{
   accessToken: string;
   email: string | null;
+  relayActive?: boolean;
+  connectedAtIso?: string | null;
 }> {
   const currentUser = auth.currentUser;
   const clientId =
@@ -601,9 +604,13 @@ export async function connectCurrentAccountDrive(): Promise<{
       'Google Drive permission was not granted. Please allow Google Drive access when prompted.'
     );
   }
-  const email =
-    (await fetchDriveAccountEmail(accessToken)) || result.user?.email || null;
-  return { accessToken, email };
+  const relay = await activateMainAccountDriveRelay(accessToken);
+  return {
+    accessToken,
+    email: relay.email || result.user?.email || null,
+    relayActive: relay.relayActive,
+    connectedAtIso: relay.connectedAtIso,
+  };
 }
 
 export async function connectSeparateGoogleDriveAccount(
@@ -625,6 +632,8 @@ export async function connectSeparateGoogleDriveAccount(
 export async function connectMainAccountDrive(): Promise<{
   accessToken: string;
   email: string | null;
+  relayActive?: boolean;
+  connectedAtIso?: string | null;
 }> {
   const clientId =
     (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
@@ -647,12 +656,62 @@ export async function signOutUser() {
   return signOut(auth);
 }
 
+async function ensureBootstrapMainAdminDocument(
+  uid: string,
+  cleanEmail: string,
+  displayName?: string | null
+): Promise<void> {
+  if (!uid || !cleanEmail) return;
+  try {
+    const adminRef = doc(db, 'admins', uid);
+    const snap = await withTimeout(getDoc(adminRef), 5000, 'Main admin doc check');
+    const resolvedName = (
+      displayName?.trim() ||
+      (cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+        ? 'OCAg System Administrator'
+        : cleanEmail)
+    ).slice(0, 100);
+    if (!snap.exists()) {
+      await withTimeout(
+        setDoc(adminRef, {
+          uid,
+          email: cleanEmail.slice(0, 150),
+          name: resolvedName,
+          role: 'main',
+          createdAt: serverTimestamp(),
+        }),
+        5000,
+        'Main admin doc create'
+      );
+    } else {
+      const existing = snap.data() as Partial<AdminUser>;
+      if (existing.role !== 'main' || existing.email?.toLowerCase() !== cleanEmail) {
+        await withTimeout(
+          updateDoc(adminRef, {
+            email: cleanEmail.slice(0, 150),
+            name: resolvedName,
+            role: 'main',
+          }),
+          5000,
+          'Main admin doc update'
+        );
+      }
+    }
+  } catch {
+    // Non-fatal if offline or rules temporarily unavailable
+  }
+}
+
 export async function resolveAdminAccess(
   uid: string,
   email?: string | null,
   displayName?: string | null
 ): Promise<AdminAccessContext> {
-  if (email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+  const normalizedEmail = (email || '').trim().toLowerCase();
+  if (normalizedEmail && BOOTSTRAP_MAIN_ADMIN_EMAILS.has(normalizedEmail)) {
+    if (uid && (typeof navigator === 'undefined' || navigator.onLine)) {
+      await ensureBootstrapMainAdminDocument(uid, normalizedEmail, displayName);
+    }
     return {
       isAdmin: true,
       role: 'main',

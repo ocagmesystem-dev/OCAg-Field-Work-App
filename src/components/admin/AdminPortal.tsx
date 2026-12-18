@@ -2317,6 +2317,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           {/* SECTION 3C: MAIN ACCOUNT GOOGLE DRIVE STORAGE (MAIN ADMIN ONLY) */}
           {isMainAdmin && section === 'storage' && (
             <MainDriveStoragePanel
+              adminEmail={adminEmail}
               config={driveStorageConfig}
               workers={workers}
               totalActivitiesCount={activities.length}

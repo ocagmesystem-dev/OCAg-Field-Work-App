@@ -170,6 +170,7 @@ export async function fetchBackendDriveStatus(): Promise<BackendDriveStatus> {
   try {
     return await callBackendDriveApi<BackendDriveStatus>('/api/drive/status', {
       method: 'GET',
+      driveToken: getDriveAccessToken(),
     });
   } catch {
     return {
@@ -179,6 +180,36 @@ export async function fetchBackendDriveStatus(): Promise<BackendDriveStatus> {
       connectedAtIso: null,
     };
   }
+}
+
+export async function activateMainAccountDriveRelay(
+  accessToken: string,
+  firebaseIdToken?: string | null
+): Promise<{
+  email: string;
+  relayActive: boolean;
+  connectedAtIso: string | null;
+}> {
+  const data = await callBackendDriveApi<{
+    ok?: boolean;
+    email?: string;
+    relayActive?: boolean;
+    connectedAtIso?: string | null;
+  }>('/api/drive/activate-relay', {
+    method: 'POST',
+    driveToken: accessToken,
+    firebaseIdToken,
+  });
+  const email = (data?.email || '').trim();
+  if (email && cachedDriveAccessToken === accessToken) {
+    cachedDriveEmail = email;
+    notifyDriveListeners();
+  }
+  return {
+    email,
+    relayActive: Boolean(data?.relayActive),
+    connectedAtIso: data?.connectedAtIso || null,
+  };
 }
 
 export async function fetchDriveAccountEmail(
@@ -281,7 +312,12 @@ function loadGoogleIdentityScript(): Promise<void> {
 export async function requestSeparateDriveAccountToken(
   oAuthClientId: string,
   loginHint?: string
-): Promise<{ accessToken: string; email: string | null }> {
+): Promise<{
+  accessToken: string;
+  email: string | null;
+  relayActive?: boolean;
+  connectedAtIso?: string | null;
+}> {
   if (!oAuthClientId) {
     throw new Error('Google Drive client configuration is missing.');
   }
@@ -330,8 +366,18 @@ export async function requestSeparateDriveAccountToken(
   });
 
   setDriveAccessToken(accessToken, cleanHint || null);
-  const email = await fetchDriveAccountEmail(accessToken);
-  return { accessToken, email };
+  try {
+    const relay = await activateMainAccountDriveRelay(accessToken);
+    return {
+      accessToken,
+      email: relay.email || cleanHint || null,
+      relayActive: relay.relayActive,
+      connectedAtIso: relay.connectedAtIso,
+    };
+  } catch (err) {
+    clearDriveAccessToken();
+    throw err;
+  }
 }
 
 export function parseDriveFolderId(input: string): string | null {

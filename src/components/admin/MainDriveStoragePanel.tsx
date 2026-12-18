@@ -37,12 +37,14 @@ import { GoogleDriveButton } from '../shared/GoogleDriveButton';
 import { BackupMigrationPanel } from './BackupMigrationPanel';
 
 interface MainDriveStoragePanelProps {
+  adminEmail: string;
   config: DriveStorageConfig | null;
   workers: WorkerProfile[];
   totalActivitiesCount: number;
 }
 
 export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
+  adminEmail,
   config,
   workers,
   totalActivitiesCount,
@@ -125,8 +127,18 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
       const res = await connectMainAccountDrive();
       setDriveConnected(true);
       setConnectedEmail(res.email);
+      if (res.relayActive) {
+        setBackendStatus({
+          ready: true,
+          mode: 'main_session',
+          ownerEmail: res.email || BOOTSTRAP_ADMIN_EMAIL,
+          connectedAtIso: res.connectedAtIso || new Date().toISOString(),
+        });
+      }
       const liveStatus = await fetchBackendDriveStatus();
-      setBackendStatus(liveStatus);
+      if (liveStatus.ready || !res.relayActive) {
+        setBackendStatus(liveStatus);
+      }
       if (
         res.email &&
         res.email.trim().toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
@@ -135,7 +147,7 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
           type: 'err',
           text: `Connected as ${res.email}, but central photo storage must use the Main Account (${BOOTSTRAP_ADMIN_EMAIL}). Please connect using ${BOOTSTRAP_ADMIN_EMAIL}.`,
         });
-      } else if (liveStatus.ready) {
+      } else if (res.relayActive || liveStatus.ready) {
         setFeedback({
           type: 'ok',
           text: `Backend relay is now ACTIVE for ${res.email || BOOTSTRAP_ADMIN_EMAIL}. Field workers can now upload and sync geotagged photos directly into your Google Drive.`,
@@ -147,6 +159,8 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
         });
       }
     } catch (err) {
+      setDriveConnected(Boolean(getDriveAccessToken()));
+      setConnectedEmail(getConnectedDriveEmail());
       setFeedback({
         type: 'err',
         text:
@@ -296,10 +310,13 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
           <div className="rounded-xl bg-white border border-[#D9E2D6] p-3.5">
             <div className="text-[11px] font-medium text-slate-500 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-[#166B1A]" />
-              Storage Owner Account
+              Storage Owner · Signed-In Admin
             </div>
             <div className="text-xs font-bold text-[#0F1F14] mt-1 truncate">
               {config?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">
+              Signed in: {adminEmail}
             </div>
           </div>
 

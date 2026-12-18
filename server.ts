@@ -29,6 +29,10 @@ interface IdentityLookupResponse {
     email?: string;
     emailVerified?: boolean;
     disabled?: boolean;
+    providerUserInfo?: Array<{
+      providerId?: string;
+      email?: string;
+    }>;
   }>;
 }
 
@@ -39,11 +43,11 @@ interface MainDriveRelaySession {
 }
 
 const PORT = Number(process.env.PORT) || 3000;
-const BOOTSTRAP_ADMIN_EMAIL = (
-  process.env.BOOTSTRAP_ADMIN_EMAIL || 'ocagmesystem@gmail.com'
-)
+const PRIMARY_MAIN_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
+const ENV_BOOTSTRAP_ADMIN_EMAIL = (process.env.BOOTSTRAP_ADMIN_EMAIL || '')
   .trim()
   .toLowerCase();
+const BOOTSTRAP_ADMIN_EMAIL = PRIMARY_MAIN_ADMIN_EMAIL;
 const DEFAULT_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
 const configPath = path.resolve(
@@ -59,10 +63,13 @@ const BUNDLED_BACKUP_PATH = path.resolve(
   'data',
   'OCAg_Fieldwork_Backup_ninth-arbor-rg33w_2026-12-16.json'
 );
-const MAIN_ADMIN_EMAILS = new Set([
-  BOOTSTRAP_ADMIN_EMAIL,
-  'ehmcentuna19@gmail.com',
-]);
+const MAIN_ADMIN_EMAILS = new Set(
+  [
+    PRIMARY_MAIN_ADMIN_EMAIL,
+    ENV_BOOTSTRAP_ADMIN_EMAIL,
+    'ehmcentuna19@gmail.com',
+  ].filter(Boolean)
+);
 
 // Strictly in-memory Main Account Google Drive relay session (never written to disk or DB).
 // Populated ONLY when the verified Main Admin connects ocagmesystem@gmail.com's Google Drive.
@@ -381,7 +388,16 @@ async function verifyFirebaseUser(
 
   const authJson = (await authRes.json()) as IdentityLookupResponse;
   const user = authJson.users?.[0];
-  if (!user?.localId || !user.email) {
+  const resolvedEmail = (
+    user?.email ||
+    user?.providerUserInfo?.find((p) => p.providerId === 'google.com')?.email ||
+    user?.providerUserInfo?.[0]?.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!user?.localId || !resolvedEmail) {
     return { ok: false, status: 401, error: 'Unable to verify user identity.' };
   }
   if (user.disabled) {
@@ -395,7 +411,7 @@ async function verifyFirebaseUser(
     ok: true,
     user: {
       uid: user.localId,
-      email: user.email.trim().toLowerCase(),
+      email: resolvedEmail,
       idToken,
     },
   };
@@ -439,7 +455,7 @@ async function verifyFirebaseAdmin(
     return {
       ok: false,
       status: 403,
-      error: 'Administrator access is required for this endpoint.',
+      error: `Administrator access is required for this endpoint (signed in as ${normalizedEmail}). Sign in as ${PRIMARY_MAIN_ADMIN_EMAIL} or have the Main Administrator grant admin access.`,
     };
   }
 
@@ -662,6 +678,16 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (!mainAccountDriveRelay) {
+        const headerDriveToken = extractGoogleDriveToken(req);
+        if (
+          headerDriveToken &&
+          MAIN_ADMIN_EMAILS.has(userVerification.user.email)
+        ) {
+          await verifyAndCacheMainAccountDriveToken(headerDriveToken);
+        }
+      }
+
       if (mainAccountDriveRelay) {
         res.json({
           ready: true,
@@ -682,6 +708,55 @@ async function startServer(): Promise<void> {
       res
         .status(500)
         .json({ error: 'Unable to check central Google Drive status.' });
+    }
+  });
+
+  app.post('/api/drive/activate-relay', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res.status(403).json({
+          error: `Only the Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) can activate central Google Drive storage.`,
+        });
+        return;
+      }
+
+      const driveToken = extractGoogleDriveToken(req);
+      if (!driveToken) {
+        res.status(401).json({
+          error: 'Google Drive access token is missing.',
+          driveAuthExpired: true,
+        });
+        return;
+      }
+
+      const mainCheck = await verifyAndCacheMainAccountDriveToken(driveToken);
+      if (!mainCheck.ok) {
+        if (mainCheck.driveAuthExpired) {
+          mainAccountDriveRelay = null;
+        }
+        res.status(mainCheck.status).json({
+          error: mainCheck.error,
+          driveAuthExpired: mainCheck.driveAuthExpired,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        email: mainCheck.email,
+        relayActive: true,
+        connectedAtIso: mainAccountDriveRelay?.connectedAtIso || new Date().toISOString(),
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to activate Main Account Google Drive relay on backend.',
+      });
     }
   });
 
@@ -733,6 +808,7 @@ async function startServer(): Promise<void> {
         email: about.email,
         displayName: about.displayName,
         relayActive: normalized === BOOTSTRAP_ADMIN_EMAIL,
+        connectedAtIso: mainAccountDriveRelay?.connectedAtIso || null,
       });
     } catch {
       res
