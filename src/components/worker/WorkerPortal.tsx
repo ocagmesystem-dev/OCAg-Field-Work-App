@@ -282,6 +282,17 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     refreshQueue();
   }, [refreshQueue]);
 
+  // Automatically clear any queued activity whose ID is already saved in cloudActivities
+  useEffect(() => {
+    if (queuedItems.length === 0 || cloudActivities.length === 0) return;
+    const syncedIds = new Set(cloudActivities.map((a) => a.id));
+    const alreadySynced = queuedItems.filter((item) => syncedIds.has(item.id));
+    if (alreadySynced.length === 0) return;
+    void Promise.all(
+      alreadySynced.map((item) => removeQueuedActivity(item.id))
+    ).then(() => refreshQueue());
+  }, [queuedItems, cloudActivities, refreshQueue]);
+
   useEffect(() => {
     const syncNetworkState = () => {
       setBrowserOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
@@ -530,7 +541,10 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               lowerMsg.includes('offline') ||
               lowerMsg.includes('unavailable') ||
               lowerMsg.includes('did not return a valid file id') ||
-              lowerMsg.includes('upload relay')
+              lowerMsg.includes('upload relay') ||
+              lowerMsg.includes('permission') ||
+              lowerMsg.includes('awaiting approval') ||
+              lowerMsg.includes('denied')
             ) {
               break;
             }

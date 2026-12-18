@@ -92,9 +92,14 @@ service cloud.firestore {
 
     function identityMatches(data) {
       return isMainAdmin() || (
+        exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
         data.workerName == myWorker().fullName &&
         data.employeeId == myWorker().employeeId &&
         (!('department' in data) || data.department == myWorker().department)
+      ) || (
+        isOfficeAdmin() &&
+        !exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
+        (!('department' in data) || data.department == myAdminOffice())
       );
     }
 

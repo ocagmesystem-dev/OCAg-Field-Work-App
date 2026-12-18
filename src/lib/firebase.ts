@@ -1297,45 +1297,165 @@ export async function uploadFieldActivityWithPhoto(
     }
   }
 
-  const driveResult = await uploadFieldPhotoToDrive(activity, mainDriveConfig);
-
+  const liveUser = auth.currentUser;
+  const liveUid = liveUser?.uid || activity.workerId;
   const activityRef = doc(db, 'field_activities', activity.id);
-  const cleanDepartment = activity.department?.trim().slice(0, 80);
+
+  // Fetch live worker profile from Firestore so workerName, employeeId, and department
+  // match firestore.rules identityMatches() verbatim (avoiding stale mobile cache or trim drift).
+  let liveWorker: WorkerProfile | null = null;
+  if (liveUser) {
+    try {
+      const workerSnap = await withTimeout(
+        getDoc(doc(db, 'workers', liveUser.uid)),
+        7000,
+        'Worker profile lookup'
+      );
+      if (workerSnap.exists()) {
+        liveWorker = workerSnap.data() as WorkerProfile;
+      }
+    } catch {
+      // Fall back to passed activity fields if offline/transient error
+    }
+  }
+
+  const effectiveWorkerName =
+    (liveWorker?.fullName && liveWorker.fullName.length >= 2
+      ? liveWorker.fullName
+      : activity.workerName.trim()
+    ).slice(0, 100);
+  const effectiveEmployeeId =
+    (liveWorker?.employeeId && liveWorker.employeeId.length >= 2
+      ? liveWorker.employeeId
+      : activity.employeeId.trim()
+    ).slice(0, 40);
+  const effectiveDepartment = liveWorker
+    ? liveWorker.department
+    : activity.department?.trim().slice(0, 80);
+
+  const driveResult = await uploadFieldPhotoToDrive(
+    {
+      ...activity,
+      workerId: liveUid,
+      workerName: effectiveWorkerName,
+      employeeId: effectiveEmployeeId,
+      department: effectiveDepartment,
+    },
+    mainDriveConfig
+  );
+
+  const safeBarangay = (activity.barangay.trim() || 'Maasin City').slice(0, 60);
+  const safeActivityType = (activity.activityType.trim() || 'Field Activity').slice(0, 60);
+  const safeDescription = (activity.description.trim() || safeActivityType).slice(0, 1000);
+  const safeActivityDate = /^\d{4}-\d{2}-\d{2}$/.test(activity.activityDate)
+    ? activity.activityDate
+    : new Date().toISOString().slice(0, 10);
+  const safeTimeLogged = /^\d{2}:\d{2}$/.test(activity.timeLogged)
+    ? activity.timeLogged
+    : '00:00';
+  const safeWebViewLink =
+    driveResult.driveWebViewLink &&
+    driveResult.driveWebViewLink.startsWith('https://drive.google.com/')
+      ? driveResult.driveWebViewLink.slice(0, 500)
+      : `https://drive.google.com/file/d/${driveResult.driveFileId}/view`;
+  const safeImageUrl =
+    driveResult.driveImageUrl &&
+    /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//.test(
+      driveResult.driveImageUrl
+    )
+      ? driveResult.driveImageUrl.slice(0, 500)
+      : `https://drive.google.com/thumbnail?id=${driveResult.driveFileId}&sz=w1600`;
+  const safeFilePath =
+    (driveResult.driveFilePath || `OCA Fieldwork Photos/${activity.id}.jpg`).slice(0, 300);
 
   const activityPayload: Record<string, unknown> = {
     id: activity.id,
-    workerId: activity.workerId,
-    workerName: activity.workerName.trim().slice(0, 100),
-    employeeId: activity.employeeId.trim().slice(0, 40),
-    barangay: activity.barangay.trim().slice(0, 60),
-    activityType: activity.activityType.trim().slice(0, 60),
-    description: activity.description.trim().slice(0, 1000),
-    activityDate: activity.activityDate,
-    timeLogged: activity.timeLogged,
+    workerId: liveUid,
+    workerName: effectiveWorkerName,
+    employeeId: effectiveEmployeeId,
+    barangay: safeBarangay,
+    activityType: safeActivityType,
+    description: safeDescription,
+    activityDate: safeActivityDate,
+    timeLogged: safeTimeLogged,
     latitude: Number(activity.latitude.toFixed(6)),
     longitude: Number(activity.longitude.toFixed(6)),
     gpsAccuracy: Math.max(0, Math.min(50000, Math.round(activity.gpsAccuracy))),
-    gpsSource: activity.gpsSource,
+    gpsSource: activity.gpsSource === 'gps' ? 'gps' : 'approximate',
     photoId: activity.photoId,
     hasPhoto: true,
     photoStorage: 'google_drive',
-    driveFolderId: driveResult.driveFolderId,
     driveFileId: driveResult.driveFileId,
-    driveFilePath: driveResult.driveFilePath.slice(0, 300),
-    driveWebViewLink: driveResult.driveWebViewLink.slice(0, 500),
-    driveImageUrl: driveResult.driveImageUrl.slice(0, 500),
+    driveFilePath: safeFilePath,
+    driveWebViewLink: safeWebViewLink,
+    driveImageUrl: safeImageUrl,
     verificationStatus: 'submitted',
     adminNotes: '',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
-  if (cleanDepartment && cleanDepartment.length >= 2) {
-    activityPayload.department = cleanDepartment;
+  if (
+    driveResult.driveFolderId &&
+    /^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFolderId)
+  ) {
+    activityPayload.driveFolderId = driveResult.driveFolderId;
+  }
+  if (effectiveDepartment && effectiveDepartment.length >= 2 && effectiveDepartment.length <= 80) {
+    activityPayload.department = effectiveDepartment;
   }
 
   try {
     await setDoc(activityRef, activityPayload);
   } catch (error) {
+    const errCode =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code || '').toLowerCase()
+        : '';
+    const errMsg = error instanceof Error ? error.message.toLowerCase() : '';
+    const isPermissionDenied =
+      errCode.includes('permission-denied') ||
+      errMsg.includes('missing or insufficient permissions');
+
+    if (isPermissionDenied) {
+      // If a previous attempt already committed this activity doc to Firestore,
+      // setDoc triggers `allow update` (which denies overwriting createdAt). Treat as already synced.
+      try {
+        const existingSnap = await getDoc(activityRef);
+        if (
+          existingSnap.exists() &&
+          existingSnap.data()?.workerId === liveUid
+        ) {
+          return;
+        }
+      } catch {
+        // Not already saved; fall through to diagnostic error
+      }
+
+      const diagParts: string[] = [];
+      if (!liveUser) {
+        diagParts.push('not signed in');
+      } else {
+        if (!liveUser.emailVerified) diagParts.push('email not verified');
+        if (!liveWorker) {
+          diagParts.push(`no workers/${liveUser.uid} profile in ${FIRESTORE_DATABASE_ID}`);
+        } else {
+          if (liveWorker.status !== 'approved') {
+            diagParts.push(`worker status is "${liveWorker.status}" (must be "approved")`);
+          }
+          if (liveWorker.fullName.length < 2) diagParts.push('fullName too short');
+          if (liveWorker.employeeId.length < 2) diagParts.push('employeeId too short');
+          if (liveWorker.department && liveWorker.department.length < 2) {
+            diagParts.push('department invalid');
+          }
+        }
+      }
+      if (diagParts.length > 0) {
+        throw new Error(
+          `Firestore denied saving this activity (${diagParts.join('; ')}).`
+        );
+      }
+    }
+
     handleFirestoreError(
       error,
       OperationType.WRITE,
