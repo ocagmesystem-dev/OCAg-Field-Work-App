@@ -455,6 +455,7 @@ function captureGoogleDriveCredential(
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (credential?.accessToken) {
     setDriveAccessToken(credential.accessToken, result.user?.email || null);
+    void fetchDriveAccountEmail(credential.accessToken);
     return credential.accessToken;
   }
   return null;
@@ -555,6 +556,15 @@ export async function connectCurrentAccountDrive(): Promise<{
   email: string | null;
 }> {
   const currentUser = auth.currentUser;
+  const clientId =
+    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+  if (clientId) {
+    return requestSeparateDriveAccountToken(
+      clientId,
+      currentUser?.email || undefined
+    );
+  }
+
   const driveProvider = new GoogleAuthProvider();
   for (const scope of GOOGLE_DRIVE_SCOPES) {
     driveProvider.addScope(scope);
@@ -602,6 +612,11 @@ export async function connectMainAccountDrive(): Promise<{
   accessToken: string;
   email: string | null;
 }> {
+  const clientId =
+    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
+  if (clientId) {
+    return requestSeparateDriveAccountToken(clientId, BOOTSTRAP_ADMIN_EMAIL);
+  }
   const currentUser = auth.currentUser;
   if (
     currentUser?.email &&
@@ -762,7 +777,41 @@ export async function checkIsAdmin(
   return ctx.isAdmin;
 }
 
-export async function fetchMyWorkerProfile(uid: string): Promise<WorkerProfile | null> {
+async function relinkLegacyWorkerRecords(
+  newUid: string,
+  legacyUid: string
+): Promise<void> {
+  if (!legacyUid || legacyUid === newUid) return;
+  try {
+    const [actSnap, planSnap] = await Promise.all([
+      getDocs(
+        query(collection(db, 'field_activities'), where('workerId', '==', legacyUid), limit(200))
+      ),
+      getDocs(
+        query(collection(db, 'field_work_plans'), where('workerId', '==', legacyUid), limit(200))
+      ),
+    ]);
+    const refsToRelink = [...actSnap.docs.map((d) => d.ref), ...planSnap.docs.map((d) => d.ref)];
+    for (let i = 0; i < refsToRelink.length; i += 400) {
+      const chunk = refsToRelink.slice(i, i + 400);
+      const batch = writeBatch(db);
+      for (const ref of chunk) {
+        batch.update(ref, {
+          workerId: newUid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('Legacy record relink skipped:', err);
+  }
+}
+
+export async function fetchMyWorkerProfile(
+  uid: string,
+  email?: string | null
+): Promise<WorkerProfile | null> {
   const path = `workers/${uid}`;
   const docRef = doc(db, 'workers', uid);
   try {
@@ -774,7 +823,68 @@ export async function fetchMyWorkerProfile(uid: string): Promise<WorkerProfile |
         // Fall through
       }
     }
-    return snap.exists() ? (snap.data() as WorkerProfile) : null;
+    if (snap.exists()) {
+      const existingProfile = snap.data() as WorkerProfile;
+      if (existingProfile.legacyUid && (typeof navigator === 'undefined' || navigator.onLine)) {
+        void relinkLegacyWorkerRecords(uid, existingProfile.legacyUid);
+      }
+      return existingProfile;
+    }
+
+    // Check if an imported backup profile exists under a legacy UID for this verified email
+    const cleanEmail = email?.trim().toLowerCase() || '';
+    if (cleanEmail && (typeof navigator === 'undefined' || navigator.onLine)) {
+      try {
+        const legacySnap = await withTimeout(
+          getDocs(
+            query(collection(db, 'workers'), where('email', '==', cleanEmail), limit(1))
+          ),
+          6000,
+          'Imported worker lookup'
+        );
+        if (!legacySnap.empty) {
+          const legacyDoc = legacySnap.docs[0];
+          const legacyData = legacyDoc.data() as WorkerProfile;
+          const legacyUid = legacyDoc.id;
+          if (legacyUid !== uid) {
+            const migratedPayload: Record<string, unknown> = {
+              uid,
+              email: cleanEmail.slice(0, 150),
+              fullName: legacyData.fullName.trim().slice(0, 100),
+              employeeId: legacyData.employeeId.trim().slice(0, 40),
+              designation: legacyData.designation.trim().slice(0, 80),
+              department: legacyData.department.trim().slice(0, 80),
+              contactNumber: legacyData.contactNumber.trim().slice(0, 25),
+              assignedZone: legacyData.assignedZone.trim().slice(0, 250),
+              status: legacyData.status,
+              legacyUid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            };
+            if (legacyData.profilePhotoData) {
+              migratedPayload.profilePhotoData = legacyData.profilePhotoData;
+            }
+            const batch = writeBatch(db);
+            batch.set(docRef, migratedPayload);
+            batch.delete(legacyDoc.ref);
+            await batch.commit();
+
+            await relinkLegacyWorkerRecords(uid, legacyUid);
+
+            return {
+              ...legacyData,
+              uid,
+              email: cleanEmail,
+              legacyUid,
+            };
+          }
+        }
+      } catch (claimErr) {
+        console.warn('Imported worker profile claim skipped:', claimErr);
+      }
+    }
+
+    return null;
   } catch (error) {
     // Offline fallback: read from Firestore IndexedDB cache, then localStorage session cache
     try {
@@ -899,7 +1009,7 @@ export async function registerWorkerProfile(input: {
     const status: WorkerStatus = input.isAdminUser ? 'approved' : 'pending';
     const payload = {
       uid: input.uid,
-      email: input.email.trim().slice(0, 150),
+      email: input.email.trim().toLowerCase().slice(0, 150),
       fullName: cleanName,
       employeeId: cleanEmpId,
       designation: cleanDesignation,

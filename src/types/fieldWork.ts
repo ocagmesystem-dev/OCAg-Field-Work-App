@@ -56,6 +56,7 @@ export interface WorkerProfile {
   assignedZone: string;
   status: WorkerStatus;
   profilePhotoData?: string;
+  legacyUid?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

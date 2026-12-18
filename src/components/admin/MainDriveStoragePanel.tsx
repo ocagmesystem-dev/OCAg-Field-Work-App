@@ -30,6 +30,7 @@ import {
   WorkerProfile,
 } from '../../types/fieldWork';
 import { GoogleDriveButton } from '../shared/GoogleDriveButton';
+import { BackupMigrationPanel } from './BackupMigrationPanel';
 
 interface MainDriveStoragePanelProps {
   config: DriveStorageConfig | null;
@@ -509,6 +510,8 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
           </div>
         </form>
       </section>
+
+      <BackupMigrationPanel />
     </div>
   );
 };

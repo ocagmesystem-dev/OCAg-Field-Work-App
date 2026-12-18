@@ -97,6 +97,12 @@ export async function fetchDriveAccountEmail(
         },
       }
     );
+    if (res.status === 401 || res.status === 403) {
+      if (cachedDriveAccessToken === accessToken) {
+        clearDriveAccessToken();
+      }
+      return null;
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as {
       user?: { emailAddress?: string; displayName?: string };

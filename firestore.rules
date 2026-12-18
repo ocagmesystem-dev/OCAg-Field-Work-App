@@ -75,6 +75,13 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/workers/$(request.auth.uid)).data;
     }
 
+    function isMyLegacyWorkerId(wid) {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
+        'legacyUid' in myWorker() &&
+        myWorker().legacyUid == wid;
+    }
+
     function identityMatches(data) {
       return isMainAdmin() || (
         data.workerName == myWorker().fullName &&
@@ -134,7 +141,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'email', 'fullName', 'employeeId', 'designation',
           'department', 'contactNumber', 'assignedZone', 'status',
-          'profilePhotoData', 'createdAt', 'updatedAt'
+          'profilePhotoData', 'legacyUid', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == workerId && isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
@@ -150,6 +157,7 @@ service cloud.firestore {
           data.profilePhotoData.size() <= 120000 &&
           (data.profilePhotoData == '' || data.profilePhotoData.matches('^data:image/jpeg;base64,.*'))
         )) &&
+        (!('legacyUid' in data) || (data.legacyUid is string && isValidId(data.legacyUid))) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -315,8 +323,8 @@ service cloud.firestore {
     match /offices/{officeId} {
       allow get: if isSignedIn() && isValidId(officeId) && (
         isMainAdmin() ||
-        (isOfficeAdmin() && existing().name == myAdminOffice()) ||
-        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower())
+        (resource != null && isOfficeAdmin() && existing().name == myAdminOffice()) ||
+        (resource != null && isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().name == myAdminOffice()) ||
@@ -354,10 +362,7 @@ service cloud.firestore {
         isValidAdmin(incoming(), adminId) &&
         incoming().createdAt == request.time &&
         (
-          (
-            isMainAdmin() &&
-            (exists(/databases/$(database)/documents/workers/$(adminId)) || adminId == request.auth.uid)
-          ) ||
+          isMainAdmin() ||
           (
             adminId == request.auth.uid &&
             incoming().role == 'office_admin' &&
@@ -385,11 +390,13 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(workerId) && (
         workerId == request.auth.uid ||
         isMainAdmin() ||
-        (isOfficeAdmin() && existing().department == myAdminOffice())
+        (resource != null && isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        (resource != null && isVerifiedUser() && existing().email.lower() == request.auth.token.email.lower())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (isSignedIn() && existing().uid == request.auth.uid);
+        (isSignedIn() && existing().uid == request.auth.uid) ||
+        (isVerifiedUser() && existing().email == request.auth.token.email.lower());
 
       allow create: if isVerifiedUser() && isValidId(workerId) &&
         isValidWorker(incoming(), workerId) &&
@@ -399,7 +406,20 @@ service cloud.firestore {
           (
             incoming().uid == request.auth.uid &&
             incoming().status == 'pending' &&
-            incoming().department == 'Pending Office Assignment'
+            incoming().department == 'Pending Office Assignment' &&
+            !('legacyUid' in incoming())
+          ) ||
+          (
+            incoming().uid == request.auth.uid &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            'legacyUid' in incoming() &&
+            isValidId(incoming().legacyUid) &&
+            incoming().legacyUid != request.auth.uid &&
+            exists(/databases/$(database)/documents/workers/$(incoming().legacyUid)) &&
+            get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.email.lower() == request.auth.token.email.lower() &&
+            incoming().status == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.status &&
+            incoming().department == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.department &&
+            incoming().employeeId == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.employeeId
           ) ||
           (
             isOfficeAdmin() &&
@@ -460,46 +480,62 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isMainAdmin() && isValidId(workerId);
+      allow delete: if isValidId(workerId) && (
+        isMainAdmin() ||
+        (
+          isVerifiedUser() &&
+          workerId != request.auth.uid &&
+          existing().email.lower() == request.auth.token.email.lower() &&
+          existsAfter(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
+          getAfter(/databases/$(database)/documents/workers/$(request.auth.uid)).data.email.lower() == request.auth.token.email.lower()
+        )
+      );
     }
 
     // Field Activities collection (office-scoped for Designated Office Admins)
     match /field_activities/{activityId} {
       allow get: if isSignedIn() && isValidId(activityId) && (
-        existing().workerId == request.auth.uid ||
         isMainAdmin() ||
-        (isOfficeAdmin() && existing().department == myAdminOffice())
+        (resource != null && existing().workerId == request.auth.uid) ||
+        (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
+        (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (isSignedIn() && existing().workerId == request.auth.uid);
+        (isSignedIn() && existing().workerId == request.auth.uid) ||
+        isMyLegacyWorkerId(existing().workerId);
 
       allow create: if isVerifiedUser() && isValidId(activityId) &&
         isValidFieldActivity(incoming(), activityId) &&
-        incoming().workerId == request.auth.uid &&
-        incoming().verificationStatus == 'submitted' &&
-        incoming().adminNotes == '' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (isMainAdmin() || isOfficeAdmin() || isApprovedWorker()) &&
-        identityMatches(incoming()) &&
-        activityHasDriveLink(incoming());
+        activityHasDriveLink(incoming()) &&
+        (
+          isMainAdmin() ||
+          (
+            incoming().workerId == request.auth.uid &&
+            incoming().verificationStatus == 'submitted' &&
+            incoming().adminNotes == '' &&
+            (isOfficeAdmin() || isApprovedWorker()) &&
+            identityMatches(incoming())
+          )
+        );
 
       allow update: if isVerifiedUser() && isValidId(activityId) &&
         isValidFieldActivity(incoming(), activityId) &&
         incoming().id == existing().id &&
-        incoming().workerId == existing().workerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
           (
             isMainAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'verificationStatus', 'adminNotes', 'department', 'updatedAt'
+              'workerId', 'verificationStatus', 'adminNotes', 'department', 'updatedAt'
             ])
           ) ||
           (
             isOfficeAdmin() &&
+            incoming().workerId == existing().workerId &&
             existing().department == myAdminOffice() &&
             incoming().department == existing().department &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -508,12 +544,20 @@ service cloud.firestore {
           ) ||
           (
             isApprovedWorker() &&
+            incoming().workerId == existing().workerId &&
             existing().workerId == request.auth.uid &&
             existing().verificationStatus == 'submitted' &&
             incoming().verificationStatus == existing().verificationStatus &&
             incoming().adminNotes == existing().adminNotes &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'description', 'updatedAt'
+            ])
+          ) ||
+          (
+            isMyLegacyWorkerId(existing().workerId) &&
+            incoming().workerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'workerId', 'updatedAt'
             ])
           )
         );
@@ -528,9 +572,9 @@ service cloud.firestore {
     // all photos live exclusively in the Main Account's Google Drive and only links are stored in Firestore.
     match /activity_photos/{photoId} {
       allow get: if isSignedIn() && isValidId(photoId) && (
-        existing().workerId == request.auth.uid ||
         isMainAdmin() ||
-        (isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
+        (resource != null && existing().workerId == request.auth.uid) ||
+        (resource != null && isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
       );
       allow list: if isMainAdmin();
       allow create: if false;
@@ -544,13 +588,15 @@ service cloud.firestore {
     // Field Work Plans collection (scheduled activities, office-scoped for Office Admins)
     match /field_work_plans/{planId} {
       allow get: if isSignedIn() && isValidId(planId) && (
-        existing().workerId == request.auth.uid ||
         isMainAdmin() ||
-        (isOfficeAdmin() && existing().department == myAdminOffice())
+        (resource != null && existing().workerId == request.auth.uid) ||
+        (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
+        (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (isSignedIn() && existing().workerId == request.auth.uid);
+        (isSignedIn() && existing().workerId == request.auth.uid) ||
+        isMyLegacyWorkerId(existing().workerId);
 
       allow create: if isVerifiedUser() && isValidId(planId) &&
         isValidFieldWorkPlan(incoming(), planId) &&
@@ -562,18 +608,18 @@ service cloud.firestore {
       allow update: if isVerifiedUser() && isValidId(planId) &&
         isValidFieldWorkPlan(incoming(), planId) &&
         incoming().id == existing().id &&
-        incoming().workerId == existing().workerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
           (
             isMainAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'department', 'updatedAt'
+              'workerId', 'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'department', 'updatedAt'
             ])
           ) ||
           (
             isOfficeAdmin() &&
+            incoming().workerId == existing().workerId &&
             existing().department == myAdminOffice() &&
             incoming().department == existing().department &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -582,9 +628,17 @@ service cloud.firestore {
           ) ||
           (
             isApprovedWorker() &&
+            incoming().workerId == existing().workerId &&
             existing().workerId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'updatedAt'
+            ])
+          ) ||
+          (
+            isMyLegacyWorkerId(existing().workerId) &&
+            incoming().workerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'workerId', 'updatedAt'
             ])
           )
         );
@@ -596,14 +650,14 @@ service cloud.firestore {
       );
     }
 
-    // Immutable Admin Audit Logs (Main Admin reads, all admins append)
+    // Immutable Admin Audit Logs (Main Admin reads, all admins append; Main Admin may import historical logs)
     match /audit_logs/{logId} {
       allow get: if isMainAdmin() && isValidId(logId);
       allow list: if isMainAdmin();
       allow create: if isAdmin() && isValidId(logId) &&
         isValidAuditLog(incoming(), logId) &&
-        incoming().actorUid == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time &&
+        (isMainAdmin() || incoming().actorUid == request.auth.uid);
       allow update: if false;
       allow delete: if false;
     }

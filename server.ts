@@ -14,6 +14,7 @@ interface FirebaseAppletConfig {
 interface VerifiedAdminContext {
   uid: string;
   email: string;
+  isMainAdmin: boolean;
 }
 
 interface IdentityLookupResponse {
@@ -39,6 +40,16 @@ const configPath = path.resolve(
 const firebaseConfig = JSON.parse(
   fs.readFileSync(configPath, 'utf8')
 ) as FirebaseAppletConfig;
+
+const BUNDLED_BACKUP_PATH = path.resolve(
+  import.meta.dirname,
+  'data',
+  'OCAg_Fieldwork_Backup_ninth-arbor-rg33w_2026-12-16.json'
+);
+const MAIN_ADMIN_EMAILS = new Set([
+  BOOTSTRAP_ADMIN_EMAIL,
+  'ehmcentuna19@gmail.com',
+]);
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 90;
@@ -99,9 +110,21 @@ async function verifyFirebaseAdmin(
     firebaseConfig.apiKey
   )}`;
 
+  const requestReferer =
+    (typeof req.headers.referer === 'string' && req.headers.referer.startsWith('http')
+      ? req.headers.referer
+      : typeof req.headers.origin === 'string' && req.headers.origin.startsWith('http')
+        ? `${req.headers.origin}/`
+        : (process.env.APP_URL || '').trim()
+          ? `${(process.env.APP_URL || '').trim().replace(/\/+$/, '')}/`
+          : `https://${firebaseConfig.projectId}.firebaseapp.com/`);
+
   const authRes = await fetch(lookupUrl, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Referer: requestReferer,
+    },
     body: JSON.stringify({ idToken }),
   });
 
@@ -122,10 +145,10 @@ async function verifyFirebaseAdmin(
   }
 
   const normalizedEmail = user.email.trim().toLowerCase();
-  if (normalizedEmail === BOOTSTRAP_ADMIN_EMAIL) {
+  if (MAIN_ADMIN_EMAILS.has(normalizedEmail)) {
     return {
       ok: true,
-      admin: { uid: user.localId, email: normalizedEmail },
+      admin: { uid: user.localId, email: normalizedEmail, isMainAdmin: true },
     };
   }
 
@@ -149,9 +172,18 @@ async function verifyFirebaseAdmin(
     };
   }
 
+  const adminDocJson = (await adminCheckRes.json()) as {
+    fields?: { role?: { stringValue?: string } };
+  };
+  const roleVal = adminDocJson.fields?.role?.stringValue || 'main';
+
   return {
     ok: true,
-    admin: { uid: user.localId, email: normalizedEmail },
+    admin: {
+      uid: user.localId,
+      email: normalizedEmail,
+      isMainAdmin: roleVal !== 'office_admin',
+    },
   };
 }
 
@@ -246,6 +278,96 @@ async function startServer(): Promise<void> {
       res.status(500).json({
         error: 'Unable to load Google Maps configuration from backend.',
       });
+    }
+  });
+
+  app.get('/api/admin/bundled-backup/meta', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res.status(403).json({ error: 'Main Administrator access is required.' });
+        return;
+      }
+      if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
+        res.json({ available: false });
+        return;
+      }
+      const parsed = JSON.parse(
+        fs.readFileSync(BUNDLED_BACKUP_PATH, 'utf8')
+      ) as {
+        version?: string;
+        exportedAtIso?: string;
+        sourceProjectId?: string;
+        exportedByEmail?: string;
+        counts?: Record<string, number>;
+      };
+      res.json({
+        available: true,
+        fileName: path.basename(BUNDLED_BACKUP_PATH),
+        version: parsed.version || null,
+        exportedAtIso: parsed.exportedAtIso || null,
+        sourceProjectId: parsed.sourceProjectId || null,
+        exportedByEmail: parsed.exportedByEmail || null,
+        counts: parsed.counts || {},
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to inspect bundled backup.' });
+    }
+  });
+
+  app.get('/api/admin/bundled-backup', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res.status(403).json({ error: 'Main Administrator access is required.' });
+        return;
+      }
+      if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
+        res.status(404).json({ error: 'Bundled backup file not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      fs.createReadStream(BUNDLED_BACKUP_PATH).pipe(res);
+    } catch {
+      res.status(500).json({ error: 'Unable to read bundled backup file.' });
+    }
+  });
+
+  app.get('/api/admin/firestore-rules', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const verification = await verifyFirebaseAdmin(req);
+      if (!verification.ok) {
+        res.status(verification.status).json({ error: verification.error });
+        return;
+      }
+      if (!verification.admin.isMainAdmin) {
+        res.status(403).json({ error: 'Main Administrator access is required.' });
+        return;
+      }
+      const rulesPath = path.resolve(import.meta.dirname, 'firestore.rules');
+      if (!fs.existsSync(rulesPath)) {
+        res.status(404).json({ error: 'firestore.rules file not found.' });
+        return;
+      }
+      const rules = fs.readFileSync(rulesPath, 'utf8');
+      res.json({
+        projectId: firebaseConfig.projectId,
+        databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+        rules,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to read firestore.rules.' });
     }
   });
 

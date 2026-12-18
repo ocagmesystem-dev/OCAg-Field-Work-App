@@ -139,6 +139,12 @@
           "type": "string",
           "maxLength": 120000
         },
+        "legacyUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

@@ -116,6 +116,8 @@ function AppContent() {
   );
   const [loadingContext, setLoadingContext] = useState(false);
   const [authServiceError, setAuthServiceError] = useState<string | null>(null);
+  const [firestoreRulesBlocked, setFirestoreRulesBlocked] = useState(false);
+  const [rulesCopyStatus, setRulesCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
 
   const [pathname, setPathname] = useState<string>(() => getCurrentPathname());
   const activeRoute = resolveRoute(pathname);
@@ -216,6 +218,7 @@ function AppContent() {
       }
 
       setAuthServiceError(null);
+      setFirestoreRulesBlocked(false);
 
       // Verify ID token health before mounting live Firestore listeners so
       // service-restricted or expired auth sessions do not loop Firestore token fetches.
@@ -288,19 +291,44 @@ function AppContent() {
 
       setLoadingContext(!cached || cached.uid !== firebaseUser.uid);
       try {
-        const [adminCtx, profile] = await Promise.all([
+        const [adminResult, profileResult] = await Promise.allSettled([
           resolveAdminAccess(
             firebaseUser.uid,
             firebaseUser.email,
             firebaseUser.displayName
           ),
-          fetchMyWorkerProfile(firebaseUser.uid),
+          fetchMyWorkerProfile(firebaseUser.uid, firebaseUser.email),
         ]);
-        const resolvedProfile =
-          profile ??
-          (cached && cached.uid === firebaseUser.uid
+
+        const adminCtx =
+          adminResult.status === 'fulfilled'
+            ? adminResult.value
+            : {
+                isAdmin: false,
+                role: null,
+                assignedOffice: null,
+                officeId: null,
+              };
+
+        let resolvedProfile: WorkerProfile | null =
+          cached && cached.uid === firebaseUser.uid
             ? cached.workerProfile
-            : null);
+            : null;
+
+        if (profileResult.status === 'fulfilled') {
+          resolvedProfile = profileResult.value ?? resolvedProfile;
+        } else {
+          const errMsg =
+            profileResult.reason instanceof Error
+              ? profileResult.reason.message
+              : String(profileResult.reason || '');
+          if (errMsg.toLowerCase().includes('permission')) {
+            setFirestoreRulesBlocked(true);
+            setAuthServiceError(
+              'Firestore Security Rules on project ocag-field-work-app are still blocking access. Copy and publish firestore.rules in Firebase Console, then reload.'
+            );
+          }
+        }
 
         setIsAdminUser(adminCtx.isAdmin);
         setAdminRole(adminCtx.role);
@@ -328,9 +356,34 @@ function AppContent() {
     return unsub;
   }, []);
 
+  const handleCopyFirestoreRules = async () => {
+    if (!user) return;
+    setRulesCopyStatus('copying');
+    try {
+      const idToken = await user.getIdToken(false);
+      const res = await fetch('/api/admin/firestore-rules', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!res.ok) {
+        throw new Error('Unable to load firestore.rules');
+      }
+      const data = (await res.json()) as { rules?: string };
+      if (!data.rules) {
+        throw new Error('Empty rules payload');
+      }
+      await navigator.clipboard.writeText(data.rules);
+      setRulesCopyStatus('copied');
+      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
+    } catch {
+      setRulesCopyStatus('error');
+      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
+    }
+  };
+
   const handleExplicitSignOut = async () => {
     clearCachedSession();
     setAuthServiceError(null);
+    setFirestoreRulesBlocked(false);
     setOfflineSession(null);
     setWorkerProfile(null);
     setIsAdminUser(false);
@@ -338,6 +391,59 @@ function AppContent() {
     setAdminOffice(null);
     setAdminOfficeId(null);
     await signOutUser();
+  };
+
+  const renderAuthErrorBanner = () => {
+    if (!authServiceError) return null;
+    return (
+      <div className="bg-amber-50 border-b border-amber-300 text-amber-950 px-4 py-3 text-xs md:text-sm flex flex-wrap items-center justify-center gap-2.5">
+        <span className="font-medium text-center">{authServiceError}</span>
+        {firestoreRulesBlocked && isAdminUser && user && (
+          <>
+            <button
+              type="button"
+              onClick={() => void handleCopyFirestoreRules()}
+              className="px-3 py-1.5 rounded-lg bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] cursor-pointer"
+            >
+              {rulesCopyStatus === 'copying'
+                ? 'Copying...'
+                : rulesCopyStatus === 'copied'
+                  ? 'Copied firestore.rules!'
+                  : rulesCopyStatus === 'error'
+                    ? 'Copy Failed — Open File'
+                    : 'Copy firestore.rules'}
+            </button>
+            <a
+              href="https://console.firebase.google.com/project/ocag-field-work-app/firestore/databases/-default-/rules"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-semibold hover:bg-amber-800"
+            >
+              Open Firebase Rules Console
+            </a>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-3 py-1.5 rounded-lg border border-amber-400 bg-white text-amber-950 text-xs font-semibold hover:bg-amber-100 cursor-pointer"
+            >
+              Reload App
+            </button>
+          </>
+        )}
+        {!firestoreRulesBlocked && (
+          <button
+            type="button"
+            onClick={() => {
+              setAuthServiceError(null);
+              void handleExplicitSignOut();
+            }}
+            className="px-3 py-1 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 cursor-pointer"
+          >
+            Reset Session
+          </button>
+        )}
+      </div>
+    );
   };
 
   if (activeRoute === 'privacy' || activeRoute === 'terms') {
@@ -445,33 +551,25 @@ function AppContent() {
     }
 
     return (
-      <Suspense
-        fallback={<AppLoadingFallback message="Opening Admin Web Portal..." />}
-      >
-        <AdminPortal
-          adminEmail={activeEmail}
-          adminRole={adminRole || 'main'}
-          adminOffice={adminOffice}
-          onSwitchToWorkerApp={() => navigatePath('/')}
-        />
-      </Suspense>
+      <>
+        {renderAuthErrorBanner()}
+        <Suspense
+          fallback={<AppLoadingFallback message="Opening Admin Web Portal..." />}
+        >
+          <AdminPortal
+            adminEmail={activeEmail}
+            adminRole={adminRole || 'main'}
+            adminOffice={adminOffice}
+            onSwitchToWorkerApp={() => navigatePath('/')}
+          />
+        </Suspense>
+      </>
     );
   }
 
   return (
     <>
-      {authServiceError && (
-        <div className="bg-red-50 border-b border-red-200 text-red-900 px-4 py-2.5 text-xs md:text-sm flex flex-wrap items-center justify-center gap-3">
-          <span className="font-medium text-center">{authServiceError}</span>
-          <button
-            type="button"
-            onClick={() => void handleExplicitSignOut()}
-            className="px-3 py-1 rounded-lg bg-red-700 text-white text-xs font-semibold hover:bg-red-800 cursor-pointer"
-          >
-            Reset Session
-          </button>
-        </div>
-      )}
+      {renderAuthErrorBanner()}
       <Suspense
         fallback={<AppLoadingFallback message="Opening Field Worker App..." />}
       >
