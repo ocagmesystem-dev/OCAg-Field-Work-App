@@ -125,10 +125,14 @@ export interface QueuedFieldActivity {
 }
 
 export interface FieldWorkDayEntry {
+  id: string;
   barangay: string;
   activityType: string;
   description: string;
   timeLogged: string;
+  latitude: number;
+  longitude: number;
+  gpsAccuracy: number;
   verificationStatus: VerificationStatus;
   adminNotes: string;
 }
@@ -140,6 +144,12 @@ export interface DtrDayRow {
   barangays: string[];
   activityCount: number;
   activityDescriptions: string;
+  departureTime: string;
+  arrivalTime: string;
+  gpsStamps: string[];
+  verifiedCount: number;
+  unverifiedActivityIds: string[];
+  verificationState: 'empty' | 'verified' | 'partial' | 'pending';
   remarks: string;
   entries: FieldWorkDayEntry[];
 }

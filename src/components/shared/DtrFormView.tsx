@@ -1,107 +1,513 @@
-import React from 'react';
-import { AlertTriangle, Download, Printer } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Loader2,
+  Printer,
+  SlidersHorizontal,
+} from 'lucide-react';
 import {
   buildWorkerDtrRows,
   downloadCsv,
   formatMonthTitle,
   formatYearMonth,
 } from '../../lib/dtrUtils';
-import { FieldActivity, WorkerProfile } from '../../types/fieldWork';
+import { adminUpdateActivityVerification } from '../../lib/firebase';
+import {
+  FieldActivity,
+  FieldWorkPlan,
+  WorkerProfile,
+} from '../../types/fieldWork';
 
 interface DtrFormViewProps {
   worker: WorkerProfile;
   activities: FieldActivity[];
+  plans?: FieldWorkPlan[];
   year: number;
   monthIndex0: number;
+  canVerify?: boolean;
+}
+
+interface DayClaimOverride {
+  dep?: string;
+  arr?: string;
+  rate?: string;
+  meal?: string;
+}
+
+interface ItineraryMetaSettings {
+  appendix: string;
+  cityProvince: string;
+  authorizedBy: string;
+  transportMode: string;
+  certifyingOfficer: string;
+  certifyingTitle: string;
+  claimantLabel: string;
+}
+
+const DEFAULT_META_KEY = 'oca_itinerary_meta_defaults_v1';
+
+function loadDefaultOfficeMeta(): Partial<ItineraryMetaSettings> {
+  try {
+    const raw = localStorage.getItem(DEFAULT_META_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as Partial<ItineraryMetaSettings>;
+  } catch {
+    return {};
+  }
+}
+
+function saveDefaultOfficeMeta(meta: Partial<ItineraryMetaSettings>): void {
+  try {
+    localStorage.setItem(DEFAULT_META_KEY, JSON.stringify(meta));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function getClaimStorageKey(workerUid: string, ym: string): string {
+  return `oca_itinerary_claims_v1_${workerUid}_${ym}`;
+}
+
+function loadDayClaims(
+  workerUid: string,
+  ym: string
+): Record<number, DayClaimOverride> {
+  try {
+    const raw = localStorage.getItem(getClaimStorageKey(workerUid, ym));
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<number, DayClaimOverride>;
+  } catch {
+    return {};
+  }
+}
+
+function saveDayClaims(
+  workerUid: string,
+  ym: string,
+  claims: Record<number, DayClaimOverride>
+): void {
+  try {
+    localStorage.setItem(
+      getClaimStorageKey(workerUid, ym),
+      JSON.stringify(claims)
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function parseAmount(val?: string): number {
+  if (!val) return 0;
+  const cleaned = val.replace(/[^0-9.]/g, '');
+  const num = Number.parseFloat(cleaned);
+  return Number.isFinite(num) && num >= 0 ? num : 0;
+}
+
+function formatCurrencyCell(amount: number): string {
+  if (amount <= 0) return '';
+  return amount.toLocaleString('en-PH', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
 }
 
 export const DtrFormView: React.FC<DtrFormViewProps> = ({
   worker,
   activities,
+  plans = [],
   year,
   monthIndex0,
+  canVerify = false,
 }) => {
-  const rows = buildWorkerDtrRows(activities, worker.uid, year, monthIndex0);
-  const monthTitle = formatMonthTitle(year, monthIndex0);
   const ym = formatYearMonth(year, monthIndex0);
+  const monthTitle = formatMonthTitle(year, monthIndex0);
+  const monthUpper = new Date(year, monthIndex0, 1)
+    .toLocaleString('en-US', { month: 'long' })
+    .toUpperCase()
+    .concat(` ${year}`);
 
-  const excludedFlaggedActivities = activities
-    .filter(
-      (a) =>
-        a.workerId === worker.uid &&
-        a.activityDate.startsWith(ym) &&
-        a.verificationStatus === 'flagged'
-    )
-    .sort((a, b) =>
-      `${a.activityDate} ${a.timeLogged}`.localeCompare(
-        `${b.activityDate} ${b.timeLogged}`
-      )
-    );
+  const rows = useMemo(
+    () => buildWorkerDtrRows(activities, worker.uid, year, monthIndex0, plans),
+    [activities, worker.uid, year, monthIndex0, plans]
+  );
+
+  const [showFormOptions, setShowFormOptions] = useState(false);
+  const [verifyingDay, setVerifyingDay] = useState<number | 'all' | null>(null);
+  const [verifyError, setVerifyError] = useState('');
+
+  const [dayClaims, setDayClaims] = useState<Record<number, DayClaimOverride>>(
+    () => loadDayClaims(worker.uid, ym)
+  );
+
+  const [meta, setMeta] = useState<ItineraryMetaSettings>(() => {
+    const saved = loadDefaultOfficeMeta();
+    return {
+      appendix: saved.appendix ?? '',
+      cityProvince: saved.cityProvince ?? 'MAASIN CITY, SO. LEYTE',
+      authorizedBy: saved.authorizedBy ?? 'CITY MAYOR',
+      transportMode: saved.transportMode ?? 'MOTORCYCLE',
+      certifyingOfficer: saved.certifyingOfficer ?? 'ENGR. JULIUS B. MONGE',
+      certifyingTitle: saved.certifyingTitle ?? 'CITY AGRICULTURIST',
+      claimantLabel: worker.fullName.toUpperCase(),
+    };
+  });
+
+  useEffect(() => {
+    setDayClaims(loadDayClaims(worker.uid, ym));
+  }, [worker.uid, ym]);
+
+  useEffect(() => {
+    setMeta((prev) => ({
+      ...prev,
+      claimantLabel: worker.fullName.toUpperCase(),
+    }));
+  }, [worker.uid, worker.fullName]);
+
+  const updateMeta = (
+    field: keyof ItineraryMetaSettings,
+    value: string
+  ): void => {
+    setMeta((prev) => {
+      const next = { ...prev, [field]: value };
+      if (field !== 'claimantLabel') {
+        saveDefaultOfficeMeta({
+          appendix: next.appendix,
+          cityProvince: next.cityProvince,
+          authorizedBy: next.authorizedBy,
+          transportMode: next.transportMode,
+          certifyingOfficer: next.certifyingOfficer,
+          certifyingTitle: next.certifyingTitle,
+        });
+      }
+      return next;
+    });
+  };
+
+  const updateDayClaim = (
+    day: number,
+    field: keyof DayClaimOverride,
+    value: string
+  ): void => {
+    setDayClaims((prev) => {
+      const next = {
+        ...prev,
+        [day]: {
+          ...prev[day],
+          [field]: value,
+        },
+      };
+      saveDayClaims(worker.uid, ym, next);
+      return next;
+    });
+  };
+
+  const excludedFlaggedActivities = useMemo(
+    () =>
+      activities
+        .filter(
+          (a) =>
+            a.workerId === worker.uid &&
+            a.activityDate.startsWith(ym) &&
+            a.verificationStatus === 'flagged'
+        )
+        .sort((a, b) =>
+          `${a.activityDate} ${a.timeLogged}`.localeCompare(
+            `${b.activityDate} ${b.timeLogged}`
+          )
+        ),
+    [activities, worker.uid, ym]
+  );
+
+  const weekendExcludedCount = useMemo(
+    () =>
+      activities.filter((a) => {
+        if (
+          a.workerId !== worker.uid ||
+          !a.activityDate.startsWith(ym) ||
+          a.verificationStatus === 'flagged'
+        ) {
+          return false;
+        }
+        const parts = a.activityDate.split('-').map(Number);
+        if (parts.length !== 3) return false;
+        const w = new Date(parts[0], parts[1] - 1, parts[2]).getDay();
+        return w === 0 || w === 6;
+      }).length,
+    [activities, worker.uid, ym]
+  );
 
   const activeDays = rows.filter((r) => r.activityCount > 0).length;
   const totalLogs = rows.reduce((sum, r) => sum + r.activityCount, 0);
-  const uniqueBarangays = Array.from(
-    new Set(rows.flatMap((r) => r.barangays))
-  ).sort();
+  const verifiedLogsCount = rows.reduce((sum, r) => sum + r.verifiedCount, 0);
+  const allUnverifiedIds = useMemo(
+    () => rows.flatMap((r) => r.unverifiedActivityIds),
+    [rows]
+  );
+
+  const grandTotalClaim = useMemo(
+    () =>
+      rows.reduce((sum, row) => {
+        const claim = dayClaims[row.day];
+        const rowTotal = parseAmount(claim?.rate) + parseAmount(claim?.meal);
+        return sum + rowTotal;
+      }, 0),
+    [rows, dayClaims]
+  );
+
+  const handleVerifyDay = async (day: number, activityIds: string[]) => {
+    if (!canVerify || activityIds.length === 0) return;
+    setVerifyingDay(day);
+    setVerifyError('');
+    try {
+      await Promise.all(
+        activityIds.map((id) =>
+          adminUpdateActivityVerification(id, 'verified', '')
+        )
+      );
+    } catch (err) {
+      setVerifyError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify field activity.'
+      );
+    } finally {
+      setVerifyingDay(null);
+    }
+  };
+
+  const handleVerifyAllMonth = async () => {
+    if (!canVerify || allUnverifiedIds.length === 0) return;
+    setVerifyingDay('all');
+    setVerifyError('');
+    try {
+      await Promise.all(
+        allUnverifiedIds.map((id) =>
+          adminUpdateActivityVerification(id, 'verified', '')
+        )
+      );
+    } catch (err) {
+      setVerifyError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to verify pending field activities.'
+      );
+    } finally {
+      setVerifyingDay(null);
+    }
+  };
 
   const handleExportCsv = () => {
     const headers = [
-      'Day',
-      'Date',
-      'Weekday',
-      'Barangay',
-      'Activity Description / Field Notes',
-      'Remarks',
+      'DATE',
+      'DESTINATION',
+      'PURPOSE',
+      'AUTHORIZED BY',
+      'TIME DEPAR.',
+      'TIME ARRL.',
+      'GPS COORDINATE STAMP',
+      'TRANSPORTATION MODE',
+      'TRANSPORTATION RATE',
+      'MEAL ALLOW.',
+      'TOTAL (P)',
+      'REMARKS',
     ];
-    const csvRows = rows.map((r) => [
-      r.day,
-      r.dateStr,
-      r.weekday,
-      r.barangays.join(' / ') || '-',
-      r.activityDescriptions || '-',
-      r.remarks || '',
-    ]);
+    const csvRows = rows.map((r) => {
+      const claim = dayClaims[r.day] || {};
+      const dep = claim.dep !== undefined ? claim.dep : r.departureTime;
+      const arr = claim.arr !== undefined ? claim.arr : r.arrivalTime;
+      const rateNum = parseAmount(claim.rate);
+      const mealNum = parseAmount(claim.meal);
+      const totalNum = rateNum + mealNum;
+      return [
+        r.day,
+        r.barangays.join(', '),
+        r.activityDescriptions,
+        meta.authorizedBy,
+        dep,
+        arr,
+        r.gpsStamps.join(' | '),
+        meta.transportMode,
+        rateNum > 0 ? rateNum.toFixed(2) : '',
+        mealNum > 0 ? mealNum.toFixed(2) : '',
+        totalNum > 0 ? totalNum.toFixed(2) : '',
+        r.remarks,
+      ];
+    });
     downloadCsv(
-      `FieldWorkActivities_${worker.employeeId}_${ym}.csv`,
+      `Itinerary_Daily_Activities_${worker.employeeId}_${ym}.csv`,
       headers,
       csvRows
     );
   };
 
+  const officeStationLabel = (
+    worker.department || 'OFFICE OF THE CITY AGRICULTURIST'
+  ).toUpperCase();
+  const positionLabel = (worker.designation || '').toUpperCase();
+
   return (
     <div className="space-y-4">
+      {/* Action & Summary Toolbar (Screen Only) */}
       <div className="no-print flex flex-wrap items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
-        <div className="text-sm text-slate-700 tabular-nums">
-          <span className="font-semibold text-slate-900">{worker.fullName}</span>
-          {' · '}
-          {activeDays} active field days · {totalLogs} logs ·{' '}
-          {uniqueBarangays.length} barangays covered
-          {excludedFlaggedActivities.length > 0 && (
-            <span className="text-amber-800 font-medium">
-              {' · '}
-              {excludedFlaggedActivities.length} flagged excluded
+        <div className="text-xs sm:text-sm text-slate-700 tabular-nums space-y-0.5">
+          <div>
+            <span className="font-semibold text-slate-900">
+              {worker.fullName}
             </span>
-          )}
+            {' · '}
+            {rows.length} weekdays (Mon–Fri) · {activeDays} active days ·{' '}
+            {totalLogs} logs · {verifiedLogsCount}/{totalLogs} verified
+            {excludedFlaggedActivities.length > 0 && (
+              <span className="text-amber-800 font-medium">
+                {' · '}
+                {excludedFlaggedActivities.length} flagged excluded
+              </span>
+            )}
+            {weekendExcludedCount > 0 && (
+              <span className="text-slate-500">
+                {' · '}
+                {weekendExcludedCount} Sat/Sun log
+                {weekendExcludedCount === 1 ? '' : 's'} omitted
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Saturdays &amp; Sundays excluded · Landscape print ready · Click
+            RATE, MEAL ALLOW., or TIME cells to fill travel claim amounts
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {canVerify && allUnverifiedIds.length > 0 && (
+            <button
+              type="button"
+              disabled={verifyingDay !== null}
+              onClick={() => void handleVerifyAllMonth()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#166B1A] text-white text-xs font-semibold hover:bg-[#125615] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {verifyingDay === 'all' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              )}
+              Verify All ({allUnverifiedIds.length})
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowFormOptions((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            {showFormOptions ? 'Hide Form Options' : 'Form Options'}
+          </button>
           <button
             type="button"
             onClick={handleExportCsv}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Download className="w-4 h-4" />
+            <Download className="w-3.5 h-3.5" />
             Export CSV
           </button>
           <button
             type="button"
             onClick={() => window.print()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Printer className="w-4 h-4" />
-            Print Field Work Activities
+            <Printer className="w-3.5 h-3.5" />
+            Print Itinerary
           </button>
         </div>
       </div>
+
+      {verifyError && (
+        <div className="no-print rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-800">
+          {verifyError}
+        </div>
+      )}
+
+      {/* Optional Form Header / Signatory Customizer (Screen Only) */}
+      {showFormOptions && (
+        <div className="no-print rounded-xl border border-slate-200 bg-white p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">Appendix</span>
+            <input
+              type="text"
+              value={meta.appendix}
+              onChange={(e) => updateMeta('appendix', e.target.value)}
+              placeholder="e.g. Appendix A"
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">
+              City / Province
+            </span>
+            <input
+              type="text"
+              value={meta.cityProvince}
+              onChange={(e) => updateMeta('cityProvince', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">
+              Authorized By (Vertical)
+            </span>
+            <input
+              type="text"
+              value={meta.authorizedBy}
+              onChange={(e) => updateMeta('authorizedBy', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">
+              Transportation Mode (Vertical)
+            </span>
+            <input
+              type="text"
+              value={meta.transportMode}
+              onChange={(e) => updateMeta('transportMode', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">
+              Claimant Signature Name
+            </span>
+            <input
+              type="text"
+              value={meta.claimantLabel}
+              onChange={(e) => updateMeta('claimantLabel', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block font-semibold text-slate-700">
+              Certifying Supervisor Name
+            </span>
+            <input
+              type="text"
+              value={meta.certifyingOfficer}
+              onChange={(e) => updateMeta('certifyingOfficer', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+          <label className="space-y-1 sm:col-span-2">
+            <span className="block font-semibold text-slate-700">
+              Certifying Supervisor Title
+            </span>
+            <input
+              type="text"
+              value={meta.certifyingTitle}
+              onChange={(e) => updateMeta('certifyingTitle', e.target.value)}
+              className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </label>
+        </div>
+      )}
 
       {excludedFlaggedActivities.length > 0 && (
         <div className="no-print rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-2">
@@ -109,13 +515,16 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
             <span>
               {excludedFlaggedActivities.length} Flagged{' '}
-              {excludedFlaggedActivities.length === 1 ? 'Activity' : 'Activities'}{' '}
-              Excluded from DTR ({monthTitle})
+              {excludedFlaggedActivities.length === 1
+                ? 'Activity'
+                : 'Activities'}{' '}
+              Excluded from Itinerary ({monthTitle})
             </span>
           </div>
           <p className="text-xs text-amber-800">
-            Flagged field submissions are automatically omitted from the DTR table,
-            day counts, and CSV export until verified by an administrator.
+            Flagged field submissions are automatically omitted from the
+            Itinerary of Daily Activities and CSV export until verified by an
+            administrator.
           </p>
           <div className="divide-y divide-amber-200/70 rounded-lg border border-amber-200 bg-white overflow-hidden">
             {excludedFlaggedActivities.map((act) => (
@@ -143,168 +552,379 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
         </div>
       )}
 
-      {/* Printable Field Work Activities Form */}
-      <div className="bg-white border border-slate-300 rounded-xl p-6 sm:p-8 text-slate-900 overflow-x-auto">
-        <div className="min-w-[680px]">
-          <div className="flex items-start justify-between border-b-2 border-slate-900 pb-4 mb-4">
-            <div className="flex items-center gap-3.5">
-              <img
-                src="/logo.png"
-                alt="Office of the City Agriculturist Seal"
-                className="w-12 h-12 rounded-full object-cover shrink-0"
-              />
-              <div>
-                <div className="text-xs font-medium text-slate-600">
-                  Monthly Field Operations Accomplishment Report
-                </div>
-                <h2 className="text-xl font-bold tracking-tight text-slate-900 mt-0.5">
-                  FIELD WORK ACTIVITIES
-                </h2>
-                <div className="text-xs text-slate-600 mt-0.5">
-                  Office of the City Agriculturist · City Government of Maasin · Southern Leyte
-                </div>
-              </div>
-            </div>
-            <div className="text-right text-xs tabular-nums space-y-0.5">
-              <div className="font-semibold text-slate-900">
-                For the Month of {monthTitle}
-              </div>
-              <div className="text-slate-600">
-                Employee ID: {worker.employeeId}
-              </div>
-              <div className="text-slate-600">
-                Area Coverage: {worker.assignedZone}
-              </div>
-            </div>
-          </div>
+      {/* Printable Itinerary of Daily Activities Sheet (Landscape) */}
+      <div className="print-itinerary bg-white border border-slate-300 rounded-xl p-4 sm:p-6 text-[#111111] overflow-x-auto print:border-0 print:rounded-none print:p-0 print:overflow-visible">
+        <div className="min-w-[1040px] max-w-[1200px] mx-auto print:min-w-0 print:max-w-none font-[Arial,Helvetica,sans-serif] text-[11px] leading-snug">
+          <h1 className="font-bold text-[13px] tracking-tight mb-3.5 font-[Arial,Helvetica,sans-serif] text-[#111111]">
+            ITINERARY OF DAILY ACTIVITIES OF FIELD EMPLOYEE:
+          </h1>
 
-          <div className="grid grid-cols-3 gap-4 text-xs mb-4 pb-3 border-b border-slate-200">
-            <div>
-              <span className="text-slate-500">Employee Name: </span>
-              <span className="font-semibold text-slate-900">
+          {/* Top Metadata Grid */}
+          <div className="grid grid-cols-[1.1fr_1.1fr_1fr] gap-x-4 gap-y-1.5 text-[11px] mb-2">
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">NAME:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 uppercase">
                 {worker.fullName}
               </span>
             </div>
-            <div>
-              <span className="text-slate-500">Designation: </span>
-              <span className="font-semibold text-slate-900">
-                {worker.designation}
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">OFFICE STATION:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 uppercase">
+                {officeStationLabel}
               </span>
             </div>
-            <div>
-              <span className="text-slate-500">Office: </span>
-              <span className="font-semibold text-slate-900">
-                {worker.department}
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">APPENDIX:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 min-h-[15px]">
+                {meta.appendix || '\u00A0'}
+              </span>
+            </div>
+
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">MONTH:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 uppercase">
+                {monthUpper}
+              </span>
+            </div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">POSITION:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 uppercase">
+                {positionLabel || '\u00A0'}
+              </span>
+            </div>
+            <div className="flex items-baseline gap-1.5">
+              <span className="whitespace-nowrap">CITY/PROVINCE:</span>
+              <span className="flex-1 border-b border-[#222222] text-center font-bold px-1 uppercase">
+                {meta.cityProvince}
               </span>
             </div>
           </div>
 
-          <table className="w-full border-collapse text-xs tabular-nums">
+          {/* Main 12-Column Weekday Itinerary Table */}
+          <table className="w-full border-collapse table-fixed font-[Arial,Helvetica,sans-serif] text-[#111111]">
+            <colgroup>
+              <col className="w-[3.5%]" />
+              <col className="w-[11%]" />
+              <col className="w-[19.5%]" />
+              <col className="w-[5.5%]" />
+              <col className="w-[4.5%]" />
+              <col className="w-[4.5%]" />
+              <col className="w-[15%]" />
+              <col className="w-[5.5%]" />
+              <col className="w-[4.5%]" />
+              <col className="w-[5%]" />
+              <col className="w-[5.5%]" />
+              <col className="w-[16%]" />
+            </colgroup>
             <thead>
-              <tr className="bg-slate-100 text-slate-800">
-                <th className="border border-slate-300 px-2 py-2 text-center w-16">
-                  Day
+              <tr>
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  DATE
                 </th>
-                <th className="border border-slate-300 px-3 py-2 text-left w-44">
-                  Barangay
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  DESTINATION
                 </th>
-                <th className="border border-slate-300 px-3 py-2 text-left">
-                  Activity Description / Field Notes
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  PURPOSE
                 </th>
-                <th className="border border-slate-300 px-3 py-2 text-left w-40">
-                  Remarks
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  AUTHORIZED BY
+                </th>
+                <th
+                  colSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  TIME
+                </th>
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  GPS COORDINATE STAMP
+                </th>
+                <th
+                  colSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  TRANSPORTATION
+                </th>
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  MEAL ALLOW.
+                </th>
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  TOTAL (P)
+                </th>
+                <th
+                  rowSpan={2}
+                  className="border border-[#222222] font-bold text-center px-1 py-1 text-[10px] leading-tight"
+                >
+                  REMARKS
+                </th>
+              </tr>
+              <tr>
+                <th className="border border-[#222222] font-bold text-center px-0.5 py-1 text-[9.5px] leading-tight">
+                  DEPAR.
+                </th>
+                <th className="border border-[#222222] font-bold text-center px-0.5 py-1 text-[9.5px] leading-tight">
+                  ARRL.
+                </th>
+                <th className="border border-[#222222] font-bold text-center px-0.5 py-1 text-[9.5px] leading-tight">
+                  MODE
+                </th>
+                <th className="border border-[#222222] font-bold text-center px-0.5 py-1 text-[9.5px] leading-tight">
+                  RATE
                 </th>
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
-                <tr
-                  key={row.day}
-                  className={
-                    row.activityCount > 0
-                      ? 'bg-white text-slate-900 align-top'
-                      : 'bg-slate-50/40 text-slate-400'
-                  }
-                >
-                  <td className="border border-slate-300 px-2 py-1.5 text-center font-mono">
-                    {row.day} <span className="text-[10px]">{row.weekday}</span>
-                  </td>
-                  <td className="border border-slate-300 px-3 py-1.5 text-left">
-                    {row.entries.length > 0 ? (
-                      <div className="space-y-1">
-                        {row.entries.map((entry, idx) => (
-                          <div key={idx} className="text-slate-800 font-medium">
-                            {entry.barangay}
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <span>—</span>
+              {rows.map((row, idx) => {
+                const claim = dayClaims[row.day] || {};
+                const depValue =
+                  claim.dep !== undefined ? claim.dep : row.departureTime;
+                const arrValue =
+                  claim.arr !== undefined ? claim.arr : row.arrivalTime;
+                const rateValue = claim.rate ?? '';
+                const mealValue = claim.meal ?? '';
+                const rowTotal =
+                  parseAmount(rateValue) + parseAmount(mealValue);
+
+                return (
+                  <tr key={row.day} className="align-middle">
+                    {/* DATE (Weekday only, right-aligned Times New Roman) */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-right font-['Times_New_Roman',Times,serif] text-[11px] h-[20px] tabular-nums">
+                      {row.day}
+                    </td>
+
+                    {/* DESTINATION */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-[10px] leading-tight break-words">
+                      {row.barangays.length > 0
+                        ? row.barangays.join(', ')
+                        : ''}
+                    </td>
+
+                    {/* PURPOSE */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-[10px] leading-tight break-words">
+                      {row.entries.length > 0 ? (
+                        <div className="space-y-0.5">
+                          {row.entries.map((entry) => (
+                            <div key={entry.id}>
+                              <span className="font-semibold">
+                                {entry.activityType}:
+                              </span>{' '}
+                              {entry.description}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        ''
+                      )}
+                    </td>
+
+                    {/* AUTHORIZED BY (Vertical merged across all weekday rows) */}
+                    {idx === 0 && (
+                      <td
+                        rowSpan={rows.length}
+                        className="border border-[#222222] text-center p-0 align-middle"
+                      >
+                        <div className="itinerary-vertical-text font-['Times_New_Roman',Times,serif] font-bold text-[30px] tracking-[2px] uppercase">
+                          {meta.authorizedBy}
+                        </div>
+                      </td>
                     )}
-                  </td>
-                  <td className="border border-slate-300 px-3 py-1.5 text-left">
-                    {row.entries.length > 0 ? (
-                      <div className="space-y-1">
-                        {row.entries.map((entry, idx) => (
-                          <div key={idx} className="text-slate-800">
-                            <span className="font-semibold">
-                              {entry.activityType}:
-                            </span>{' '}
-                            {entry.description}
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <span>No field log</span>
+
+                    {/* TIME - DEPAR. */}
+                    <td className="border border-[#222222] px-0.5 py-0.5 text-center text-[9.5px] tabular-nums">
+                      <input
+                        type="text"
+                        aria-label={`Departure time for day ${row.day}`}
+                        value={depValue}
+                        onChange={(e) =>
+                          updateDayClaim(row.day, 'dep', e.target.value)
+                        }
+                        className="no-print w-full bg-transparent text-center text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
+                      />
+                      <span className="hidden print:inline">{depValue}</span>
+                    </td>
+
+                    {/* TIME - ARRL. */}
+                    <td className="border border-[#222222] px-0.5 py-0.5 text-center text-[9.5px] tabular-nums">
+                      <input
+                        type="text"
+                        aria-label={`Arrival time for day ${row.day}`}
+                        value={arrValue}
+                        onChange={(e) =>
+                          updateDayClaim(row.day, 'arr', e.target.value)
+                        }
+                        className="no-print w-full bg-transparent text-center text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
+                      />
+                      <span className="hidden print:inline">{arrValue}</span>
+                    </td>
+
+                    {/* GPS COORDINATE STAMP */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-center font-mono text-[9px] leading-tight tabular-nums break-words">
+                      {row.gpsStamps.length > 0 ? (
+                        <div className="space-y-0.5">
+                          {row.gpsStamps.map((stamp, sIdx) => (
+                            <div key={sIdx}>{stamp}</div>
+                          ))}
+                        </div>
+                      ) : (
+                        ''
+                      )}
+                    </td>
+
+                    {/* TRANSPORTATION - MODE (Vertical merged across all weekday rows) */}
+                    {idx === 0 && (
+                      <td
+                        rowSpan={rows.length}
+                        className="border border-[#222222] text-center p-0 align-middle"
+                      >
+                        <div className="itinerary-vertical-text font-['Times_New_Roman',Times,serif] font-bold text-[26px] tracking-[2px] uppercase">
+                          {meta.transportMode}
+                        </div>
+                      </td>
                     )}
-                  </td>
-                  <td className="border border-slate-300 px-3 py-1.5 text-left text-slate-700">
-                    {row.remarks || ''}
-                  </td>
-                </tr>
-              ))}
+
+                    {/* TRANSPORTATION - RATE */}
+                    <td className="border border-[#222222] px-0.5 py-0.5 text-right text-[9.5px] tabular-nums">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label={`Transportation rate for day ${row.day}`}
+                        value={rateValue}
+                        onChange={(e) =>
+                          updateDayClaim(row.day, 'rate', e.target.value)
+                        }
+                        className="no-print w-full bg-transparent text-right text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
+                      />
+                      <span className="hidden print:inline">
+                        {formatCurrencyCell(parseAmount(rateValue))}
+                      </span>
+                    </td>
+
+                    {/* MEAL ALLOW. */}
+                    <td className="border border-[#222222] px-0.5 py-0.5 text-right text-[9.5px] tabular-nums">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label={`Meal allowance for day ${row.day}`}
+                        value={mealValue}
+                        onChange={(e) =>
+                          updateDayClaim(row.day, 'meal', e.target.value)
+                        }
+                        className="no-print w-full bg-transparent text-right text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
+                      />
+                      <span className="hidden print:inline">
+                        {formatCurrencyCell(parseAmount(mealValue))}
+                      </span>
+                    </td>
+
+                    {/* TOTAL (P) */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-right text-[9.5px] font-medium tabular-nums">
+                      {formatCurrencyCell(rowTotal)}
+                    </td>
+
+                    {/* REMARKS (Dedicated to Verification Status & Admin Verify Action) */}
+                    <td className="border border-[#222222] px-1 py-0.5 text-[9.5px] leading-tight break-words">
+                      {row.activityCount > 0 ? (
+                        <div className="flex items-center justify-between gap-1">
+                          <span
+                            className={
+                              row.verificationState === 'verified'
+                                ? 'font-semibold text-[#145318] print:text-[#111111]'
+                                : 'text-amber-800 print:text-[#111111]'
+                            }
+                          >
+                            {row.remarks}
+                          </span>
+                          {canVerify && row.unverifiedActivityIds.length > 0 && (
+                            <button
+                              type="button"
+                              disabled={verifyingDay !== null}
+                              onClick={() =>
+                                void handleVerifyDay(
+                                  row.day,
+                                  row.unverifiedActivityIds
+                                )
+                              }
+                              className="no-print shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#166B1A] text-white text-[9px] font-semibold hover:bg-[#125615] disabled:opacity-50 cursor-pointer"
+                            >
+                              {verifyingDay === row.day ? (
+                                <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                              )}
+                              Verify
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        ''
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
-            <tfoot>
-              <tr className="bg-slate-100 font-semibold text-slate-900">
-                <td
-                  colSpan={2}
-                  className="border border-slate-300 px-3 py-2 text-right"
-                >
-                  TOTAL FOR {monthTitle}
-                </td>
-                <td className="border border-slate-300 px-3 py-2 text-left">
-                  {activeDays} active days · {totalLogs} geotagged logs ·{' '}
-                  {uniqueBarangays.length} barangays covered
-                </td>
-                <td className="border border-slate-300 px-3 py-2 text-left">
-                  &nbsp;
-                </td>
-              </tr>
-            </tfoot>
           </table>
 
-          <p className="text-[11px] text-slate-600 mt-4 leading-relaxed">
-            I CERTIFY on my honor that the above is a true and correct report of
-            the field work activities and barangay deployments performed,
-            generated from GPS-timestamped photo submissions.
-          </p>
-
-          <div className="grid grid-cols-2 gap-12 mt-8 pt-4 text-xs">
-            <div className="text-center">
-              <div className="border-b border-slate-900 pb-1 font-semibold text-slate-900">
-                {worker.fullName}
+          {/* Official 3-Column Footer */}
+          <div className="grid grid-cols-[1fr_1.1fr_1fr] gap-3 mt-2 text-[11px] font-[Arial,Helvetica,sans-serif]">
+            <div>
+              <div>CERTIFIED CORRECT:</div>
+              <div className="mt-5 font-bold border-b border-[#222222] inline-block min-w-[210px] uppercase">
+                {meta.claimantLabel}
               </div>
-              <div className="text-slate-600 mt-1">
-                Signature of Field Employee
+              <small className="block ml-9 text-[10px]">Claimant</small>
+              <div className="mt-3.5 underline uppercase">
+                {positionLabel || '\u00A0'}
+              </div>
+              <small className="block ml-9 text-[10px]">Designation</small>
+            </div>
+
+            <div>
+              <div className="font-bold">
+                2. THIS IS TO CERTIFY THAT THE TRAVEL
+              </div>
+              <div className="ml-1">
+                Is authorized and the activities were correlated under my
+                supervision.
+              </div>
+              <div className="mt-8 font-bold text-[#5b2a9e] uppercase leading-snug">
+                {meta.certifyingOfficer}
+                <br />
+                {meta.certifyingTitle}
               </div>
             </div>
-            <div className="text-center">
-              <div className="border-b border-slate-900 pb-1 font-semibold text-slate-900">
-                &nbsp;
+
+            <div>
+              <div className="flex items-baseline gap-1.5 font-bold tabular-nums">
+                <span className="whitespace-nowrap">TOTAL CLAIM:</span>
+                <span className="flex-1 border-b border-[#222222] text-right px-1 min-h-[14px]">
+                  {grandTotalClaim > 0
+                    ? `₱ ${formatCurrencyCell(grandTotalClaim)}`
+                    : '\u00A0'}
+                </span>
               </div>
-              <div className="text-slate-600 mt-1">
-                Verified by Admin / Department Head
-              </div>
+              <div className="mt-9 font-bold">APPROVED FOR PAYMENTS:</div>
             </div>
           </div>
         </div>

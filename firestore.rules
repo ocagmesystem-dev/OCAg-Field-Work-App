@@ -38,6 +38,8 @@ service cloud.firestore {
 
     function isPrimaryMainAccount() {
       return isVerifiedUser() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
         request.auth.token.email.lower() == 'ocagmesystem@gmail.com';
     }
 
@@ -56,6 +58,7 @@ service cloud.firestore {
     function isOfficeAdmin() {
       return isVerifiedUser() &&
         hasAdminDoc() &&
+        'role' in adminDoc() &&
         adminDoc().role == 'office_admin' &&
         'assignedOffice' in adminDoc() &&
         adminDoc().assignedOffice is string &&
@@ -517,9 +520,9 @@ service cloud.firestore {
         (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
         (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
       );
-      allow list: if isMainAdmin() ||
+      allow list: if (isSignedIn() && existing().workerId == request.auth.uid) ||
+        isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (isSignedIn() && existing().workerId == request.auth.uid) ||
         isMyLegacyWorkerId(existing().workerId);
 
       allow create: if isVerifiedUser() && isValidId(activityId) &&
@@ -610,9 +613,9 @@ service cloud.firestore {
         (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
         (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
       );
-      allow list: if isMainAdmin() ||
+      allow list: if (isSignedIn() && existing().workerId == request.auth.uid) ||
+        isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (isSignedIn() && existing().workerId == request.auth.uid) ||
         isMyLegacyWorkerId(existing().workerId);
 
       allow create: if isVerifiedUser() && isValidId(planId) &&

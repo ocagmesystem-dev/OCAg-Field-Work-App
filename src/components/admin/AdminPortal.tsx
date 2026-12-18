@@ -2527,8 +2527,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 <DtrFormView
                   worker={selectedDtrWorker}
                   activities={activities}
+                  plans={plans}
                   year={calYear}
                   monthIndex0={calMonth}
+                  canVerify={true}
                 />
               ) : (
                 <div className="bg-white border border-[#D9E2D6] rounded-2xl p-8 text-center text-sm text-slate-500">

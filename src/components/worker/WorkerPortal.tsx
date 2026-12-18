@@ -104,6 +104,7 @@ interface WorkerPortalProps {
   onProfileChange: (profile: WorkerProfile) => void;
   onOpenAdminPortal: () => void;
   onSignOut?: () => Promise<void>;
+  onFirestorePermissionDenied?: () => void;
 }
 
 const UPLOAD_TIMEOUT_MS = 20000;
@@ -135,6 +136,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   onProfileChange,
   onOpenAdminPortal,
   onSignOut,
+  onFirestorePermissionDenied,
 }) => {
   const [activeTab, setActiveTab] = useState<WorkerTab>('field-work');
   const [showProfileEditor, setShowProfileEditor] = useState(false);
@@ -301,14 +303,15 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       setLoadingActivities(!isOfflineSession);
     }
 
-    if (isOfflineSession || !auth.currentUser) {
+    const activeAuthUid = auth.currentUser?.uid;
+    if (isOfflineSession || !activeAuthUid || activeAuthUid !== uid) {
       setLoadingActivities(false);
       return;
     }
 
     const q = query(
       collection(db, 'field_activities'),
-      where('workerId', '==', uid),
+      where('workerId', '==', activeAuthUid),
       limit(200)
     );
     const unsub = onSnapshot(
@@ -326,20 +329,32 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       },
       (err) => {
         setLoadingActivities(false);
+        const errCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '').toLowerCase()
+            : '';
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (
           (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          errCode.includes('unavailable') ||
           msg.includes('offline') ||
-          msg.includes('unavailable') ||
-          msg.includes('permission-denied')
+          msg.includes('unavailable')
         ) {
+          return;
+        }
+        if (
+          errCode.includes('permission-denied') ||
+          msg.includes('permission-denied') ||
+          msg.includes('missing or insufficient permissions')
+        ) {
+          onFirestorePermissionDenied?.();
           return;
         }
         console.error('Field activities listener error:', err);
       }
     );
     return unsub;
-  }, [uid, workerProfile, isOfflineSession]);
+  }, [uid, workerProfile, isOfflineSession, onFirestorePermissionDenied]);
 
   // Subscribe to worker's Field Work Plans in Firestore
   useEffect(() => {
@@ -352,13 +367,14 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     }
     setPendingPlans(getPendingPlans(uid));
 
-    if (isOfflineSession || !auth.currentUser) {
+    const activeAuthUid = auth.currentUser?.uid;
+    if (isOfflineSession || !activeAuthUid || activeAuthUid !== uid) {
       return;
     }
 
     const plansQuery = query(
       collection(db, 'field_work_plans'),
-      where('workerId', '==', uid),
+      where('workerId', '==', activeAuthUid),
       limit(200)
     );
     const unsubPlans = onSnapshot(
@@ -372,20 +388,32 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
         saveCachedWorkerPlans(uid, list);
       },
       (err) => {
+        const errCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code || '').toLowerCase()
+            : '';
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
         if (
           (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          errCode.includes('unavailable') ||
           msg.includes('offline') ||
-          msg.includes('unavailable') ||
-          msg.includes('permission-denied')
+          msg.includes('unavailable')
         ) {
+          return;
+        }
+        if (
+          errCode.includes('permission-denied') ||
+          msg.includes('permission-denied') ||
+          msg.includes('missing or insufficient permissions')
+        ) {
+          onFirestorePermissionDenied?.();
           return;
         }
         console.error('Field work plans listener error:', err);
       }
     );
     return unsubPlans;
-  }, [uid, workerProfile, isOfflineSession]);
+  }, [uid, workerProfile, isOfflineSession, onFirestorePermissionDenied]);
 
   // Automatic Upload Engine when internet is connected
   const syncPendingQueue = useCallback(async () => {
@@ -1558,6 +1586,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                 <DtrFormView
                   worker={workerProfile}
                   activities={cloudActivities}
+                  plans={cloudPlans}
                   year={calYear}
                   monthIndex0={calMonth}
                 />

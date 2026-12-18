@@ -553,7 +553,10 @@ async function fetchStoredDriveConfigFromFirestore(
   }
 }
 
-async function startServer(): Promise<void> {
+export async function createApp(): Promise<{
+  app: express.Express;
+  httpServer: http.Server;
+}> {
   const app = express();
   const httpServer = http.createServer(app);
   app.disable('x-powered-by');
@@ -1274,7 +1277,7 @@ async function startServer(): Promise<void> {
 
       // Path 1: Permanent server-side Google Apps Script uploader owned by ocagmesystem@gmail.com (if configured)
       const webhook = getConfiguredMainDriveWebhook();
-      if (webhook && !mainAccountDriveRelay) {
+      if (webhook) {
         const hookRes = await fetch(webhook.url, {
           method: 'POST',
           redirect: 'follow',
@@ -1606,7 +1609,9 @@ async function startServer(): Promise<void> {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.VERCEL) {
+    /* Vercel serves dist/ itself */
+  } else if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -1638,12 +1643,18 @@ async function startServer(): Promise<void> {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`OCA Fieldwork server listening on http://0.0.0.0:${PORT}`);
-  });
+  return { app, httpServer };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start OCA Fieldwork server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  createApp()
+    .then(({ httpServer }) =>
+      httpServer.listen(PORT, '0.0.0.0', () =>
+        console.log(`OCA Fieldwork server listening on http://0.0.0.0:${PORT}`)
+      )
+    )
+    .catch((err) => {
+      console.error('Failed to start OCA Fieldwork server:', err);
+      process.exit(1);
+    });
+}

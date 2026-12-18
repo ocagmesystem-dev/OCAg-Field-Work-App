@@ -269,8 +269,11 @@ export function updatePendingPlan(
   }
 }
 
-const FIRESTORE_DATABASE_ID =
+export const FIRESTORE_DATABASE_ID =
   firebaseConfig.firestoreDatabaseId || '(default)';
+export const FIRESTORE_RULES_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${
+  FIRESTORE_DATABASE_ID === '(default)' ? '-default-' : FIRESTORE_DATABASE_ID
+}/rules`;
 
 const app = initializeApp(firebaseConfig);
 export const db = (() => {

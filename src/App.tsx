@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { Loader2, ShieldAlert } from 'lucide-react';
@@ -16,6 +16,8 @@ import {
   consumeGoogleRedirectResult,
   db,
   fetchMyWorkerProfile,
+  FIRESTORE_DATABASE_ID,
+  FIRESTORE_RULES_CONSOLE_URL,
   formatFirebaseAuthError,
   isPrimaryMainAccountEmail,
   loadCachedSession,
@@ -328,7 +330,7 @@ function AppContent() {
           if (errMsg.toLowerCase().includes('permission')) {
             setFirestoreRulesBlocked(true);
             setAuthServiceError(
-              'Firestore Security Rules on project ocag-field-work-app are still blocking access. Copy and publish firestore.rules in Firebase Console, then reload.'
+              `Firestore Security Rules on database ${FIRESTORE_DATABASE_ID} are blocking access. Publish firestore.rules to that database in Firebase Console, then reload.`
             );
           }
         }
@@ -426,6 +428,13 @@ function AppContent() {
     }
   };
 
+  const handleFirestorePermissionDenied = useCallback(() => {
+    setFirestoreRulesBlocked(true);
+    setAuthServiceError(
+      `Firestore Security Rules on database ${FIRESTORE_DATABASE_ID} denied access. Publish firestore.rules to that database in Firebase Console, then reload.`
+    );
+  }, []);
+
   const handleExplicitSignOut = async () => {
     clearCachedSession();
     setAuthServiceError(null);
@@ -460,7 +469,7 @@ function AppContent() {
                     : 'Copy firestore.rules'}
             </button>
             <a
-              href="https://console.firebase.google.com/project/ocag-field-work-app/firestore/databases/-default-/rules"
+              href={FIRESTORE_RULES_CONSOLE_URL}
               target="_blank"
               rel="noopener noreferrer"
               className="px-3 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-semibold hover:bg-amber-800"
@@ -645,6 +654,7 @@ function AppContent() {
         }}
         onOpenAdminPortal={() => navigatePath('/admin')}
         onSignOut={handleExplicitSignOut}
+        onFirestorePermissionDenied={handleFirestorePermissionDenied}
       />
     </Suspense>
     </>

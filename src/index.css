@@ -113,6 +113,13 @@
   white-space: nowrap;
 }
 
+.itinerary-vertical-text {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  margin: auto;
+  white-space: nowrap;
+}
+
 @media print {
   @page {
     size: portrait;
@@ -124,8 +131,17 @@
     margin: 10mm;
   }
 
+  @page landscape-itinerary {
+    size: landscape;
+    margin: 8mm;
+  }
+
   .print-landscape {
     page: landscape-plan;
+  }
+
+  .print-itinerary {
+    page: landscape-itinerary;
   }
 
   body {

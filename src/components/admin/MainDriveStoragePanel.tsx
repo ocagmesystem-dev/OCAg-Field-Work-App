@@ -18,6 +18,7 @@ import {
   auth,
   BOOTSTRAP_ADMIN_EMAIL,
   connectMainAccountDrive,
+  FIRESTORE_RULES_CONSOLE_URL,
 } from '../../lib/firebase';
 import {
   BackendDriveStatus,
@@ -633,17 +634,18 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
               restarts. For unattended 24/7 field worker uploads directly into{' '}
               <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span>&apos;s
               Drive, deploy this 20-line Google Apps Script under{' '}
-              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> and
-              save its Web App URL &amp; secret in AI Studio{' '}
-              <strong>Settings → Secrets</strong> as{' '}
+              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> as a{' '}
+              <strong>Web App</strong> (<strong>Execute as: Me</strong>,{' '}
+              <strong>Who has access: Anyone</strong>) and set{' '}
               <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
                 MAIN_DRIVE_UPLOAD_WEBHOOK_URL
               </code>{' '}
               and{' '}
               <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
                 MAIN_DRIVE_UPLOAD_SECRET
-              </code>
-              .
+              </code>{' '}
+              in your hosting environment variables (such as Vercel Project Settings
+              → Environment Variables or AI Studio Settings → Secrets).
             </p>
           </div>
           <button
@@ -706,7 +708,7 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
                     : 'Copy firestore.rules'}
             </button>
             <a
-              href="https://console.firebase.google.com/project/ocag-field-work-app/firestore/databases/-default-/rules"
+              href={FIRESTORE_RULES_CONSOLE_URL}
               target="_blank"
               rel="noopener noreferrer"
               className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] whitespace-nowrap"
