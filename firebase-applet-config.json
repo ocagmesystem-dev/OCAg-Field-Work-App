@@ -3,7 +3,7 @@
   "appId": "1:99757631647:web:608ac7bfba41481944daaa",
   "apiKey": "AIzaSyBiR9oaokxTBU1OWI8waTyKm62ssIq4sxI",
   "authDomain": "ocag-field-work-app.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-ocagfieldworkapp-d6be5859-39e4-473b-99b0-df961f5bc2f3",
+  "firestoreDatabaseId": "(default)",
   "storageBucket": "ocag-field-work-app.firebasestorage.app",
   "messagingSenderId": "99757631647",
   "measurementId": "G-VDQF3KT4M7",

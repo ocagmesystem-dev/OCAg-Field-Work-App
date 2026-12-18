@@ -499,9 +499,22 @@ async function verifyAuthorizedUploader(
     headers: { Authorization: `Bearer ${user.idToken}` },
   });
   if (!workerRes.ok) {
+    const detail = await workerRes.text().catch(() => '');
+    console.error(
+      `Uploader check: workers/${user.uid} lookup failed with HTTP ${workerRes.status}`,
+      detail.slice(0, 300)
+    );
+    const reason =
+      workerRes.status === 404
+        ? 'no worker profile found in the database the server uses'
+        : workerRes.status === 403
+          ? 'database rules denied reading the worker profile'
+          : 'database lookup failed';
     return {
       ok: false,
-      error: 'Only approved field workers and administrators can upload field photos.',
+      error: `Only approved field workers and administrators can upload field photos. (${reason}; HTTP ${workerRes.status}; db ${
+        firebaseConfig.firestoreDatabaseId || '(default)'
+      })`,
     };
   }
   const workerJson = (await workerRes.json()) as {
@@ -1166,9 +1179,11 @@ export async function createApp(): Promise<{
         return;
       }
 
-      // If Main Admin sent a fresh Drive token, verify it belongs to BOOTSTRAP_ADMIN_EMAIL and refresh server relay
+      const webhook = getConfiguredMainDriveWebhook();
+
+      // If webhook is not configured and Main Admin sent a fresh Drive token, verify it belongs to BOOTSTRAP_ADMIN_EMAIL and refresh server relay
       const headerDriveToken = extractGoogleDriveToken(req);
-      if (headerDriveToken && uploaderCheck.isMainAdmin) {
+      if (!webhook && headerDriveToken && uploaderCheck.isMainAdmin) {
         const mainCheck =
           await verifyAndCacheMainAccountDriveToken(headerDriveToken);
         if (!mainCheck.ok) {
@@ -1276,7 +1291,6 @@ export async function createApp(): Promise<{
       const description = `Brgy. ${barangay} | ${activityType} | ${workerName} (${employeeId}) | GPS ${latitude.toFixed(6)}, ${longitude.toFixed(6)}`;
 
       // Path 1: Permanent server-side Google Apps Script uploader owned by ocagmesystem@gmail.com (if configured)
-      const webhook = getConfiguredMainDriveWebhook();
       if (webhook) {
         const hookRes = await fetch(webhook.url, {
           method: 'POST',

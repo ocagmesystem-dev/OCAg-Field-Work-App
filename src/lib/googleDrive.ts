@@ -23,6 +23,8 @@ export interface BackendDriveStatus {
   mode: 'webhook' | 'main_session' | 'disconnected';
   ownerEmail: string;
   connectedAtIso: string | null;
+  /** Why the status check failed (shown to help diagnose 'pending activation'). */
+  error?: string;
 }
 
 export class DriveAuthRequiredError extends Error {
@@ -188,12 +190,13 @@ export async function fetchBackendDriveStatus(): Promise<BackendDriveStatus> {
       method: 'GET',
       driveToken: getDriveAccessToken(),
     });
-  } catch {
+  } catch (err) {
     return {
       ready: false,
       mode: 'disconnected',
       ownerEmail: 'ocagmesystem@gmail.com',
       connectedAtIso: null,
+      error: err instanceof Error ? err.message : 'Backend status check failed.',
     };
   }
 }

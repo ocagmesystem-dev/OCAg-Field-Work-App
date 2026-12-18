@@ -1052,6 +1052,16 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                       : 'Central Main-Account Photo Storage Pending Activation'}
                   </span>
                 </div>
+                {!centralDriveReady && mainDriveConfigLoaded && (
+                  <p className="text-[11px] font-mono text-[#925808] break-words">
+                    Diagnostic:{' '}
+                    {!mainDriveConfig?.folderId
+                      ? 'no Drive folder saved in Firestore (app_settings/drive_storage).'
+                      : backendDriveStatus.error
+                        ? `backend status check failed: ${backendDriveStatus.error}`
+                        : 'backend reports Drive not connected (webhook not configured).'}
+                  </p>
+                )}
                 <p className="text-xs text-slate-700 leading-relaxed">
                   {centralDriveReady ? (
                     <>
