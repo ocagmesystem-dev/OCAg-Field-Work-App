@@ -71,8 +71,19 @@ import {
 export const BOOTSTRAP_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
 const BOOTSTRAP_MAIN_ADMIN_EMAILS = new Set([
   BOOTSTRAP_ADMIN_EMAIL.toLowerCase(),
-  'ehmcentuna19@gmail.com',
 ]);
+
+export function isPrimaryMainAccountEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+}
+
+function assertPrimaryMainAccount(actionLabel: string): void {
+  if (!isPrimaryMainAccountEmail(auth.currentUser?.email)) {
+    throw new Error(
+      `Only the Primary Main Account (${BOOTSTRAP_ADMIN_EMAIL}) can ${actionLabel}.`
+    );
+  }
+}
 
 const SESSION_CACHE_KEY = 'oca_cached_session_v1';
 const ACTIVITIES_CACHE_PREFIX = 'oca_cached_activities_v1_';
@@ -1162,10 +1173,11 @@ export async function adminSaveMainDriveStorageConfig(input: {
   sharingMode: DriveFolderSharingMode;
 }): Promise<DriveStorageConfig> {
   const path = 'app_settings/drive_storage';
+  assertPrimaryMainAccount('configure central Google Drive storage');
   const actorUid = auth.currentUser?.uid;
   const actorEmail = auth.currentUser?.email?.trim().toLowerCase();
   if (!actorUid || !actorEmail) {
-    throw new Error('Sign in as the Main Administrator to save Google Drive storage settings.');
+    throw new Error(`Sign in as the Primary Main Account (${BOOTSTRAP_ADMIN_EMAIL}) to save Google Drive storage settings.`);
   }
 
   const cleanOwnerEmail = input.ownerEmail.trim().toLowerCase().slice(0, 150);
@@ -1485,6 +1497,7 @@ export async function adminGrantAdminAccess(
     officeId?: string;
   }
 ): Promise<void> {
+  assertPrimaryMainAccount('grant administrator access');
   const path = `admins/${worker.uid}`;
   const role: AdminRole = options?.role || 'main';
   const cleanOffice = options?.assignedOffice?.trim().slice(0, 80);
@@ -1530,19 +1543,46 @@ export async function adminRevokeAdminAccess(
   adminUid: string,
   adminEmail: string
 ): Promise<void> {
-  if (adminEmail.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
-    throw new Error('The primary administrator account cannot be removed.');
+  assertPrimaryMainAccount('revoke administrator accounts');
+  const cleanEmail = adminEmail.trim().toLowerCase();
+  if (cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    throw new Error('The primary main account cannot be revoked.');
   }
   const path = `admins/${adminUid}`;
   try {
+    const [byEmailSnap, byUidSnap] = await Promise.all([
+      cleanEmail
+        ? getDocs(
+            query(collection(db, 'offices'), where('adminEmail', '==', cleanEmail))
+          )
+        : Promise.resolve(null),
+      getDocs(query(collection(db, 'offices'), where('adminUid', '==', adminUid))),
+    ]);
+
+    const officeRefsToClear = new Map<string, ReturnType<typeof doc>>();
+    byEmailSnap?.forEach((d) => officeRefsToClear.set(d.id, d.ref));
+    byUidSnap.forEach((d) => officeRefsToClear.set(d.id, d.ref));
+
     const batch = writeBatch(db);
     batch.delete(doc(db, 'admins', adminUid));
+
+    for (const officeRef of officeRefsToClear.values()) {
+      batch.update(officeRef, {
+        adminUid: '',
+        adminEmail: '',
+        adminName: '',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
     appendAuditLogToBatch(
       batch,
       'admin_revoked',
       'admins',
       adminUid,
-      `Revoked admin portal access for ${adminEmail}`
+      officeRefsToClear.size > 0
+        ? `Revoked admin portal access for ${cleanEmail} and cleared ${officeRefsToClear.size} assigned office admin slot(s)`
+        : `Revoked admin portal access for ${cleanEmail}`
     );
     await batch.commit();
   } catch (error) {
@@ -1555,7 +1595,10 @@ export async function adminDeleteWorker(
   options?: { cascadeRecords?: boolean; hasAdminAccess?: boolean }
 ): Promise<{ deletedActivities: number; deletedPlans: number }> {
   if (worker.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
-    throw new Error('The primary administrator account cannot be deleted.');
+    throw new Error('The primary main account cannot be deleted.');
+  }
+  if (options?.hasAdminAccess) {
+    assertPrimaryMainAccount('delete an administrator account');
   }
 
   const path = `workers/${worker.uid}`;
@@ -1564,8 +1607,31 @@ export async function adminDeleteWorker(
 
   try {
     const refsToDelete = [doc(db, 'workers', worker.uid)];
+    const officeRefsToClear: Array<ReturnType<typeof doc>> = [];
     if (options?.hasAdminAccess) {
       refsToDelete.push(doc(db, 'admins', worker.uid));
+      const cleanEmail = worker.email.trim().toLowerCase();
+      const [byEmailSnap, byUidSnap] = await Promise.all([
+        cleanEmail
+          ? getDocs(
+              query(collection(db, 'offices'), where('adminEmail', '==', cleanEmail))
+            )
+          : Promise.resolve(null),
+        getDocs(query(collection(db, 'offices'), where('adminUid', '==', worker.uid))),
+      ]);
+      const seen = new Set<string>();
+      byEmailSnap?.forEach((d) => {
+        if (!seen.has(d.id)) {
+          seen.add(d.id);
+          officeRefsToClear.push(d.ref);
+        }
+      });
+      byUidSnap.forEach((d) => {
+        if (!seen.has(d.id)) {
+          seen.add(d.id);
+          officeRefsToClear.push(d.ref);
+        }
+      });
     }
 
     if (options?.cascadeRecords) {
@@ -1597,6 +1663,14 @@ export async function adminDeleteWorker(
         batch.delete(ref);
       }
       if (i === 0) {
+        for (const officeRef of officeRefsToClear) {
+          batch.update(officeRef, {
+            adminUid: '',
+            adminEmail: '',
+            adminName: '',
+            updatedAt: serverTimestamp(),
+          });
+        }
         appendAuditLogToBatch(
           batch,
           'worker_deleted',
@@ -1693,6 +1767,7 @@ export async function adminSaveOffice(input: {
   knownWorkers?: WorkerProfile[];
   knownAdmins?: AdminUser[];
 }): Promise<OfficeRecord> {
+  assertPrimaryMainAccount('create or update offices and office administrators');
   const cleanName = input.name.trim().slice(0, 80);
   const cleanDescription = (input.description || '').trim().slice(0, 200);
   const cleanAdminEmail = input.adminEmail.trim().toLowerCase().slice(0, 150);
@@ -1921,6 +1996,7 @@ export async function adminDeleteOffice(
   office: OfficeRecord,
   knownAdmins?: AdminUser[]
 ): Promise<void> {
+  assertPrimaryMainAccount('delete offices and revoke office administrators');
   const path = `offices/${office.id}`;
   try {
     const batch = writeBatch(db);

@@ -36,9 +36,14 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
     }
 
+    function isPrimaryMainAccount() {
+      return isVerifiedUser() &&
+        request.auth.token.email.lower() == 'ocagmesystem@gmail.com';
+    }
+
     function isMainAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email in ['ocagmesystem@gmail.com', 'ehmcentuna19@gmail.com'] ||
+        isPrimaryMainAccount() ||
         (
           hasAdminDoc() && (
             !('role' in adminDoc()) ||
@@ -303,11 +308,11 @@ service cloud.firestore {
     match /app_settings/{settingId} {
       allow get: if isSignedIn() && isValidId(settingId) && settingId == 'drive_storage';
       allow list: if false;
-      allow create: if isMainAdmin() && isValidId(settingId) &&
+      allow create: if isPrimaryMainAccount() && isValidId(settingId) &&
         isValidDriveStorageConfig(incoming(), settingId) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-      allow update: if isMainAdmin() && isValidId(settingId) &&
+      allow update: if isPrimaryMainAccount() && isValidId(settingId) &&
         isValidDriveStorageConfig(incoming(), settingId) &&
         incoming().id == existing().id &&
         incoming().updatedByUid == request.auth.uid &&
@@ -319,7 +324,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Offices collection (Main Admin configures Offices and their Designated Office Admin)
+    // Offices collection (Primary Main Account configures Offices and Designated Office Admins)
     match /offices/{officeId} {
       allow get: if isSignedIn() && isValidId(officeId) && (
         isMainAdmin() ||
@@ -330,7 +335,7 @@ service cloud.firestore {
         (isOfficeAdmin() && existing().name == myAdminOffice()) ||
         (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower());
 
-      allow create: if isMainAdmin() && isValidId(officeId) &&
+      allow create: if isPrimaryMainAccount() && isValidId(officeId) &&
         isValidOffice(incoming(), officeId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
@@ -341,7 +346,7 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isMainAdmin() ||
+          isPrimaryMainAccount() ||
           (
             existing().adminEmail != '' &&
             existing().adminEmail == request.auth.token.email.lower() &&
@@ -350,19 +355,19 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isMainAdmin() && isValidId(officeId);
+      allow delete: if isPrimaryMainAccount() && isValidId(officeId);
     }
 
-    // Admins collection (main admin and designated office admin accounts)
+    // Admins collection (ONLY Primary Main Account ocagmesystem@gmail.com can list, grant, update, or revoke admins)
     match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isMainAdmin());
-      allow list: if isMainAdmin();
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isPrimaryMainAccount());
+      allow list: if isPrimaryMainAccount();
 
       allow create: if isVerifiedUser() && isValidId(adminId) &&
         isValidAdmin(incoming(), adminId) &&
         incoming().createdAt == request.time &&
         (
-          isMainAdmin() ||
+          isPrimaryMainAccount() ||
           (
             adminId == request.auth.uid &&
             incoming().role == 'office_admin' &&
@@ -375,14 +380,18 @@ service cloud.firestore {
           )
         );
 
-      allow update: if isMainAdmin() && isValidId(adminId) &&
+      allow update: if isPrimaryMainAccount() && isValidId(adminId) &&
         isValidAdmin(incoming(), adminId) &&
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
+        (
+          existing().email.lower() != 'ocagmesystem@gmail.com' ||
+          incoming().role == 'main'
+        ) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email', 'role', 'assignedOffice', 'officeId']);
 
-      allow delete: if isMainAdmin() && isValidId(adminId) &&
-        !(existing().email in ['ocagmesystem@gmail.com', 'ehmcentuna19@gmail.com']);
+      allow delete: if isPrimaryMainAccount() && isValidId(adminId) &&
+        existing().email.lower() != 'ocagmesystem@gmail.com';
     }
 
     // Workers collection (PII isolated to owner, their Office Admin, or Main Admin)
@@ -481,7 +490,15 @@ service cloud.firestore {
         );
 
       allow delete: if isValidId(workerId) && (
-        isMainAdmin() ||
+        (
+          isPrimaryMainAccount() &&
+          existing().email.lower() != 'ocagmesystem@gmail.com'
+        ) ||
+        (
+          isMainAdmin() &&
+          existing().email.lower() != 'ocagmesystem@gmail.com' &&
+          !exists(/databases/$(database)/documents/admins/$(workerId))
+        ) ||
         (
           isVerifiedUser() &&
           workerId != request.auth.uid &&

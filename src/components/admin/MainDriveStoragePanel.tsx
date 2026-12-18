@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   adminSaveMainDriveStorageConfig,
+  auth,
   BOOTSTRAP_ADMIN_EMAIL,
   connectMainAccountDrive,
 } from '../../lib/firebase';
@@ -78,6 +79,27 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
     connectedAtIso: null,
   });
   const [copiedScript, setCopiedScript] = useState(false);
+  const [rulesCopyStatus, setRulesCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
+
+  const handleCopyLatestRules = async () => {
+    setRulesCopyStatus('copying');
+    try {
+      const idToken = await auth.currentUser?.getIdToken(false);
+      if (!idToken) throw new Error('Sign in required');
+      const res = await fetch('/api/admin/firestore-rules', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!res.ok) throw new Error('Unable to fetch firestore.rules');
+      const data = (await res.json()) as { rules?: string };
+      if (!data.rules) throw new Error('Empty rules payload');
+      await navigator.clipboard.writeText(data.rules);
+      setRulesCopyStatus('copied');
+      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
+    } catch {
+      setRulesCopyStatus('error');
+      window.setTimeout(() => setRulesCopyStatus('idle'), 3500);
+    }
+  };
 
   const refreshBackendStatus = () => {
     void fetchBackendDriveStatus().then(setBackendStatus);
@@ -642,6 +664,57 @@ export const MainDriveStoragePanel: React.FC<MainDriveStoragePanelProps> = ({
             )}
             {copiedScript ? 'Copied Apps Script' : 'Copy Apps Script Code'}
           </button>
+        </div>
+      </section>
+
+      {/* Firestore Security Rules Sync (Primary Main Account Only) */}
+      <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-[#0F1F14]">
+              Firestore Security Rules (Main Account Exclusive Governance)
+            </h3>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Publish the latest{' '}
+              <code className="font-mono text-[11px] bg-slate-100 px-1 py-0.5 rounded">
+                firestore.rules
+              </code>{' '}
+              in your Firebase Console so only{' '}
+              <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> can
+              grant or revoke administrator accounts, configure offices, and update
+              central Drive storage at the database level.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={rulesCopyStatus === 'copying'}
+              onClick={() => void handleCopyLatestRules()}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-50 whitespace-nowrap"
+            >
+              {rulesCopyStatus === 'copied' ? (
+                <Check className="w-3.5 h-3.5 text-[#F0B418]" />
+              ) : (
+                <Copy className="w-3.5 h-3.5 text-[#F0B418]" />
+              )}
+              {rulesCopyStatus === 'copying'
+                ? 'Copying...'
+                : rulesCopyStatus === 'copied'
+                  ? 'Copied firestore.rules!'
+                  : rulesCopyStatus === 'error'
+                    ? 'Copy Failed'
+                    : 'Copy firestore.rules'}
+            </button>
+            <a
+              href="https://console.firebase.google.com/project/ocag-field-work-app/firestore/databases/-default-/rules"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#CBDAC7] bg-white text-xs font-semibold text-[#145318] hover:bg-[#F5F9F2] whitespace-nowrap"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#166B1A]" />
+              Open Firebase Rules
+            </a>
+          </div>
         </div>
       </section>
 

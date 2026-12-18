@@ -59,6 +59,7 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   db,
   deleteFieldWorkPlan,
+  isPrimaryMainAccountEmail,
   signOutUser,
   subscribeMainDriveStorageConfig,
   switchGoogleAccount,
@@ -110,6 +111,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   onSwitchToWorkerApp,
 }) => {
   const isMainAdmin = adminRole !== 'office_admin';
+  const isPrimaryMainAccount = isPrimaryMainAccountEmail(adminEmail);
   const lockedOffice = !isMainAdmin && adminOffice ? adminOffice : null;
 
   const [section, setSection] = useState<AdminSection>('reports');
@@ -184,11 +186,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   useEffect(() => {
     if (lockedOffice) {
       setFilterOffice(lockedOffice);
-      if (section === 'offices' || section === 'storage') {
-        setSection('reports');
-      }
     }
-  }, [lockedOffice, section]);
+    if (!isPrimaryMainAccount && (section === 'offices' || section === 'storage')) {
+      setSection('reports');
+    }
+  }, [lockedOffice, isPrimaryMainAccount, section]);
 
   useEffect(() => {
     const unsub = subscribeMainDriveStorageConfig(
@@ -233,7 +235,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     );
 
     let unsubAdmins: (() => void) | undefined;
-    if (isMainAdmin) {
+    if (isPrimaryMainAccount) {
       const adminsQuery = query(collection(db, 'admins'), limit(100));
       unsubAdmins = onSnapshot(
         adminsQuery,
@@ -334,7 +336,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       unsubActivities();
       unsubPlans();
     };
-  }, [isMainAdmin, lockedOffice]);
+  }, [isMainAdmin, isPrimaryMainAccount, lockedOffice]);
 
   const workerByUid = useMemo(() => {
     const map = new Map<string, WorkerProfile>();
@@ -1046,7 +1048,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 Office of the City Agriculturist Fieldwork APP
               </div>
               <div className="text-xs text-[#E9CA79] font-medium mt-0.5 truncate">
-                {isMainAdmin ? 'Main Admin Portal' : `${lockedOffice} Admin`}
+                {isPrimaryMainAccount
+                  ? 'Primary Main Account (Full Control)'
+                  : isMainAdmin
+                    ? 'Delegated Main Admin'
+                    : `${lockedOffice} Admin`}
               </div>
             </div>
           </div>
@@ -1098,7 +1104,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               )}
             </button>
 
-            {isMainAdmin && (
+            {isPrimaryMainAccount && (
               <button
                 type="button"
                 onClick={() => setSection('offices')}
@@ -1120,7 +1126,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
-            {isMainAdmin && (
+            {isPrimaryMainAccount && (
               <button
                 type="button"
                 onClick={() => setSection('storage')}
@@ -1274,7 +1280,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           )}
 
-          {isMainAdmin &&
+          {isPrimaryMainAccount &&
             driveStorageLoaded &&
             !driveStorageConfig &&
             section !== 'storage' && (
@@ -1819,8 +1825,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           {/* SECTION 3: WORKERS & ACCESS CONTROL */}
           {section === 'workers' && (
             <div className="space-y-6">
-              {/* Administrator Accounts Panel (Main Admin Only) */}
-              {isMainAdmin && (
+              {/* Administrator Accounts Panel (Primary Main Account Only) */}
+              {isPrimaryMainAccount && (
                 <section className="bg-white border border-[#D9E2D6] rounded-2xl p-5 space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
@@ -1829,7 +1835,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         Administrator Accounts ({1 + secondaryAdmins.length})
                       </h2>
                       <p className="text-xs text-slate-600 mt-0.5">
-                        Choose another registered user account to grant Main Admin Portal access, or use the Offices tab to appoint Office-scoped Admins.
+                        Exclusive to the Primary Main Account ({BOOTSTRAP_ADMIN_EMAIL}): grant or revoke any Main Admin or Office Admin account at any time. Revoking an admin takes effect immediately.
                       </p>
                     </div>
                     <button
@@ -1947,7 +1953,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50"
                         >
                           <ShieldOff className="w-3.5 h-3.5" />
-                          Remove Admin
+                          {adminBusyId === adm.uid ? 'Revoking...' : 'Revoke Admin'}
                         </button>
                       </div>
                     ))}
@@ -2231,7 +2237,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                       Suspend
                                     </button>
                                   )}
-                                  {isMainAdmin &&
+                                  {isPrimaryMainAccount &&
                                     (!hasAdmin ? (
                                       <button
                                         type="button"
@@ -2268,7 +2274,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     Edit
                                   </button>
                                   {isMainAdmin &&
-                                    (!isBootstrap ? (
+                                    (!isBootstrap && (!hasAdmin || isPrimaryMainAccount) ? (
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -2282,11 +2288,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                         <Trash2 className="w-3.5 h-3.5" />
                                         Delete
                                       </button>
-                                    ) : (
+                                    ) : isBootstrap ? (
                                       <span className="text-[11px] font-medium text-slate-400 px-1.5">
                                         Primary
                                       </span>
-                                    ))}
+                                    ) : null)}
                                 </div>
                               </td>
                             </tr>
@@ -2300,8 +2306,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             </div>
           )}
 
-          {/* SECTION 3B: OFFICES & DESIGNATED ADMINS (MAIN ADMIN ONLY) */}
-          {isMainAdmin && section === 'offices' && (
+          {/* SECTION 3B: OFFICES & DESIGNATED ADMINS (PRIMARY MAIN ACCOUNT ONLY) */}
+          {isPrimaryMainAccount && section === 'offices' && (
             <OfficesManagementPanel
               offices={offices}
               workers={workers}
@@ -2314,8 +2320,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             />
           )}
 
-          {/* SECTION 3C: MAIN ACCOUNT GOOGLE DRIVE STORAGE (MAIN ADMIN ONLY) */}
-          {isMainAdmin && section === 'storage' && (
+          {/* SECTION 3C: MAIN ACCOUNT GOOGLE DRIVE STORAGE (PRIMARY MAIN ACCOUNT ONLY) */}
+          {isPrimaryMainAccount && section === 'storage' && (
             <MainDriveStoragePanel
               adminEmail={adminEmail}
               config={driveStorageConfig}

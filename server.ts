@@ -21,6 +21,7 @@ interface VerifiedAdminContext {
   uid: string;
   email: string;
   isMainAdmin: boolean;
+  isPrimaryMainAccount: boolean;
 }
 
 interface IdentityLookupResponse {
@@ -44,9 +45,6 @@ interface MainDriveRelaySession {
 
 const PORT = Number(process.env.PORT) || 3000;
 const PRIMARY_MAIN_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
-const ENV_BOOTSTRAP_ADMIN_EMAIL = (process.env.BOOTSTRAP_ADMIN_EMAIL || '')
-  .trim()
-  .toLowerCase();
 const BOOTSTRAP_ADMIN_EMAIL = PRIMARY_MAIN_ADMIN_EMAIL;
 const DEFAULT_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
@@ -63,13 +61,7 @@ const BUNDLED_BACKUP_PATH = path.resolve(
   'data',
   'OCAg_Fieldwork_Backup_ninth-arbor-rg33w_2026-12-16.json'
 );
-const MAIN_ADMIN_EMAILS = new Set(
-  [
-    PRIMARY_MAIN_ADMIN_EMAIL,
-    ENV_BOOTSTRAP_ADMIN_EMAIL,
-    'ehmcentuna19@gmail.com',
-  ].filter(Boolean)
-);
+const MAIN_ADMIN_EMAILS = new Set([PRIMARY_MAIN_ADMIN_EMAIL]);
 
 // Strictly in-memory Main Account Google Drive relay session (never written to disk or DB).
 // Populated ONLY when the verified Main Admin connects ocagmesystem@gmail.com's Google Drive.
@@ -441,7 +433,12 @@ async function verifyFirebaseAdmin(
   if (MAIN_ADMIN_EMAILS.has(normalizedEmail)) {
     return {
       ok: true,
-      admin: { uid, email: normalizedEmail, isMainAdmin: true },
+      admin: {
+        uid,
+        email: normalizedEmail,
+        isMainAdmin: true,
+        isPrimaryMainAccount: true,
+      },
       idToken,
     };
   }
@@ -455,7 +452,7 @@ async function verifyFirebaseAdmin(
     return {
       ok: false,
       status: 403,
-      error: `Administrator access is required for this endpoint (signed in as ${normalizedEmail}). Sign in as ${PRIMARY_MAIN_ADMIN_EMAIL} or have the Main Administrator grant admin access.`,
+      error: `Administrator access is required for this endpoint (signed in as ${normalizedEmail}). Sign in as ${PRIMARY_MAIN_ADMIN_EMAIL} or have the Main Account grant admin access.`,
     };
   }
 
@@ -470,6 +467,7 @@ async function verifyFirebaseAdmin(
       uid,
       email: normalizedEmail,
       isMainAdmin: roleVal !== 'office_admin',
+      isPrimaryMainAccount: false,
     },
     idToken,
   };
@@ -719,9 +717,9 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
+      if (!verification.admin.isPrimaryMainAccount) {
         res.status(403).json({
-          error: `Only the Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) can activate central Google Drive storage.`,
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can activate central Google Drive storage.`,
         });
         return;
       }
@@ -768,9 +766,9 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
+      if (!verification.admin.isPrimaryMainAccount) {
         res.status(403).json({
-          error: `Only the Main Administrator (${BOOTSTRAP_ADMIN_EMAIL}) can connect central Google Drive storage.`,
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can connect central Google Drive storage.`,
         });
         return;
       }
@@ -825,10 +823,10 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
-        res
-          .status(403)
-          .json({ error: 'Main Administrator access is required.' });
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can configure central Google Drive storage.`,
+        });
         return;
       }
 
@@ -1093,10 +1091,10 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
-        res
-          .status(403)
-          .json({ error: 'Main Administrator access is required.' });
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can share central Google Drive folder permissions.`,
+        });
         return;
       }
 
@@ -1462,7 +1460,7 @@ async function startServer(): Promise<void> {
       }
 
       const headerDriveToken = extractGoogleDriveToken(req);
-      if (headerDriveToken && verification.admin.isMainAdmin) {
+      if (headerDriveToken && verification.admin.isPrimaryMainAccount) {
         const mainCheck =
           await verifyAndCacheMainAccountDriveToken(headerDriveToken);
         if (!mainCheck.ok && mainCheck.driveAuthExpired) {
@@ -1516,10 +1514,10 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
-        res
-          .status(403)
-          .json({ error: 'Main Administrator access is required.' });
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can access backup metadata.`,
+        });
         return;
       }
       if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
@@ -1557,10 +1555,10 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
-        res
-          .status(403)
-          .json({ error: 'Main Administrator access is required.' });
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can download bundled backups.`,
+        });
         return;
       }
       if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
@@ -1582,10 +1580,10 @@ async function startServer(): Promise<void> {
         res.status(verification.status).json({ error: verification.error });
         return;
       }
-      if (!verification.admin.isMainAdmin) {
-        res
-          .status(403)
-          .json({ error: 'Main Administrator access is required.' });
+      if (!verification.admin.isPrimaryMainAccount) {
+        res.status(403).json({
+          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can retrieve Firestore rules.`,
+        });
         return;
       }
       const rulesPath = path.resolve(import.meta.dirname, 'firestore.rules');

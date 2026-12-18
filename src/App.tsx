@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { Loader2, ShieldAlert } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -13,8 +14,10 @@ import {
   CachedSessionData,
   clearCachedSession,
   consumeGoogleRedirectResult,
+  db,
   fetchMyWorkerProfile,
   formatFirebaseAuthError,
+  isPrimaryMainAccountEmail,
   loadCachedSession,
   resolveAdminAccess,
   saveCachedSession,
@@ -22,7 +25,7 @@ import {
   signOutUser,
 } from './lib/firebase';
 import { clearDriveAccessToken } from './lib/googleDrive';
-import { AdminRole, WorkerProfile } from './types/fieldWork';
+import { AdminRole, AdminUser, WorkerProfile } from './types/fieldWork';
 
 const AdminPortal = lazy(() =>
   import('./components/admin/AdminPortal').then((m) => ({
@@ -355,6 +358,49 @@ function AppContent() {
     });
     return unsub;
   }, []);
+
+  // Real-time admin revocation enforcement: if the Primary Main Account revokes
+  // a delegated admin account, immediately strip their Admin Portal access.
+  useEffect(() => {
+    if (!user || !isAdminUser || isPrimaryMainAccountEmail(user.email)) {
+      return;
+    }
+    const adminRef = doc(db, 'admins', user.uid);
+    const unsub = onSnapshot(
+      adminRef,
+      (snap) => {
+        if (!snap.exists()) {
+          setIsAdminUser(false);
+          setAdminRole(null);
+          setAdminOffice(null);
+          setAdminOfficeId(null);
+          const cached = loadCachedSession();
+          if (cached && cached.uid === user.uid) {
+            saveCachedSession({
+              ...cached,
+              isAdminUser: false,
+              adminRole: null,
+              adminOffice: null,
+              adminOfficeId: null,
+            });
+          }
+          return;
+        }
+        const data = snap.data() as Partial<AdminUser>;
+        const nextRole: AdminRole =
+          data.role === 'office_admin' && data.assignedOffice
+            ? 'office_admin'
+            : 'main';
+        setAdminRole(nextRole);
+        setAdminOffice(nextRole === 'office_admin' ? data.assignedOffice || null : null);
+        setAdminOfficeId(nextRole === 'office_admin' ? data.officeId || null : null);
+      },
+      () => {
+        // Ignore transient offline listener errors
+      }
+    );
+    return unsub;
+  }, [user, isAdminUser]);
 
   const handleCopyFirestoreRules = async () => {
     if (!user) return;
