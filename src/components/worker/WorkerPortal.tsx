@@ -948,6 +948,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       planTimeOut?: string;
       activity: string;
       location: string;
+      transportationMode?: string;
+      transportationRate?: number;
+      mealAllowance?: number;
     }
   ) => {
     if (plan.isQueuedOffline) {

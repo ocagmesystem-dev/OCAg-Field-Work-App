@@ -86,6 +86,9 @@ export interface FieldActivity {
   driveImageUrl?: string;
   verificationStatus: VerificationStatus;
   adminNotes: string;
+  transportationMode?: string;
+  transportationRate?: number;
+  mealAllowance?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -121,6 +124,9 @@ export interface QueuedFieldActivity {
   capturedAtIso: string;
   imageData: string;
   queuedAtIso: string;
+  transportationMode?: string;
+  transportationRate?: number;
+  mealAllowance?: number;
   lastError?: string;
 }
 
@@ -137,6 +143,16 @@ export interface FieldWorkDayEntry {
   adminNotes: string;
 }
 
+export const TRANSPORTATION_MODES = [
+  'MOTORCYCLE',
+  'TRICYCLE / HABAL-HABAL',
+  'PUBLIC UTILITY VEHICLE',
+  'OFFICE VEHICLE',
+  'HIRED VEHICLE',
+  'BOAT / MOTORBANCA',
+  'WALKING / ON FOOT',
+] as const;
+
 export interface DtrDayRow {
   day: number;
   dateStr: string;
@@ -147,6 +163,11 @@ export interface DtrDayRow {
   departureTime: string;
   arrivalTime: string;
   gpsStamps: string[];
+  transportationMode: string;
+  transportationRate: number;
+  mealAllowance: number;
+  totalClaim: number;
+  hasPlan: boolean;
   verifiedCount: number;
   unverifiedActivityIds: string[];
   verificationState: 'empty' | 'verified' | 'partial' | 'pending';
@@ -165,6 +186,9 @@ export interface FieldWorkPlan {
   planTimeOut?: string; // HH:mm (Time Out)
   activity: string;
   location: string;
+  transportationMode?: string;
+  transportationRate?: number;
+  mealAllowance?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

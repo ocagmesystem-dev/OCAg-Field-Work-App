@@ -220,6 +220,7 @@ service cloud.firestore {
           'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
           'photoId', 'hasPhoto', 'photoStorage', 'driveFolderId',
           'driveFileId', 'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
+          'transportationMode', 'transportationRate', 'mealAllowance',
           'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == activityId && isValidId(data.id) &&
@@ -244,6 +245,9 @@ service cloud.firestore {
         (!('driveFilePath' in data) || (data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300)) &&
         (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
         (!('driveImageUrl' in data) || (data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
+        (!('transportationMode' in data) || (data.transportationMode is string && data.transportationMode.size() >= 2 && data.transportationMode.size() <= 60)) &&
+        (!('transportationRate' in data) || (data.transportationRate is number && data.transportationRate >= 0 && data.transportationRate <= 50000)) &&
+        (!('mealAllowance' in data) || (data.mealAllowance is number && data.mealAllowance >= 0 && data.mealAllowance <= 50000)) &&
         (activityHasPendingDrivePhoto(data) || activityHasDriveLink(data)) &&
         data.verificationStatus in ['submitted', 'verified', 'flagged'] &&
         data.adminNotes is string && data.adminNotes.size() <= 500 &&
@@ -281,6 +285,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'workerId', 'workerName', 'employeeId', 'department',
           'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
+          'transportationMode', 'transportationRate', 'mealAllowance',
           'createdAt', 'updatedAt'
         ]) &&
         data.id is string && data.id == planId && isValidId(data.id) &&
@@ -293,6 +298,9 @@ service cloud.firestore {
         (!('planTimeOut' in data) || (data.planTimeOut is string && data.planTimeOut.size() == 5 && data.planTimeOut.matches('^\\d{2}:\\d{2}$'))) &&
         data.activity is string && data.activity.size() >= 2 && data.activity.size() <= 300 &&
         data.location is string && data.location.size() >= 2 && data.location.size() <= 150 &&
+        (!('transportationMode' in data) || (data.transportationMode is string && data.transportationMode.size() >= 2 && data.transportationMode.size() <= 60)) &&
+        (!('transportationRate' in data) || (data.transportationRate is number && data.transportationRate >= 0 && data.transportationRate <= 50000)) &&
+        (!('mealAllowance' in data) || (data.mealAllowance is number && data.mealAllowance >= 0 && data.mealAllowance <= 50000)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -680,7 +688,8 @@ service cloud.firestore {
           (
             isMainAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'workerId', 'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'department', 'updatedAt'
+              'workerId', 'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'department',
+              'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
             ])
           ) ||
           (
@@ -689,7 +698,8 @@ service cloud.firestore {
             existing().department == myAdminOffice() &&
             incoming().department == existing().department &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'updatedAt'
+              'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
+              'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
             ])
           ) ||
           (
@@ -697,7 +707,8 @@ service cloud.firestore {
             incoming().workerId == existing().workerId &&
             existing().workerId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'planDate', 'planTime', 'planTimeOut', 'activity', 'location', 'updatedAt'
+              'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
+              'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
             ])
           ) ||
           (

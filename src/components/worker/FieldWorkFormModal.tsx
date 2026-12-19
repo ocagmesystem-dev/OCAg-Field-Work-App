@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CalendarCheck2,
   Camera,
+  Car,
   CheckCircle2,
   Clock,
   Compass,
@@ -10,9 +11,10 @@ import {
   FolderOpen,
   Loader2,
   MapPin,
+  PlusCircle,
   RefreshCw,
-  Search,
   Upload,
+  Utensils,
   X,
 } from 'lucide-react';
 import {
@@ -40,6 +42,7 @@ import {
   DriveStorageConfig,
   PendingFieldWorkPlan,
   QueuedFieldActivity,
+  TRANSPORTATION_MODES,
   WorkerProfile,
 } from '../../types/fieldWork';
 import { DisplayFieldWorkPlan } from '../shared/FieldWorkPlanCalendar';
@@ -60,6 +63,9 @@ interface FieldWorkFormModalProps {
       planTimeOut?: string;
       activity: string;
       location: string;
+      transportationMode?: string;
+      transportationRate?: number;
+      mealAllowance?: number;
     }
   ) => Promise<void>;
   onCreatePlan?: (plan: PendingFieldWorkPlan) => Promise<void>;
@@ -104,6 +110,9 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
     return [...todays, ...upcoming, ...past];
   }, [plans, todayStr]);
 
+  const [entryMode, setEntryMode] = useState<'unplanned' | 'planned'>(() =>
+    plans.some((p) => p.planDate === todayStr) ? 'planned' : 'unplanned'
+  );
   const [selectedPlanId, setSelectedPlanId] = useState<string>(() => {
     const todayPlan = plans.find((p) => p.planDate === todayStr);
     return todayPlan ? todayPlan.id : '';
@@ -120,7 +129,58 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
   const [planError, setPlanError] = useState('');
   const [planNotice, setPlanNotice] = useState('');
 
-  const [barangaySearch, setBarangaySearch] = useState('');
+  // Transportation & Meal Allowance (Log Field Work card)
+  const [transportModeSelect, setTransportModeSelect] = useState<string>(() => {
+    const todayPlan = plans.find((p) => p.planDate === todayStr);
+    const existing = (todayPlan?.transportationMode || '').trim().toUpperCase();
+    if (
+      existing &&
+      TRANSPORTATION_MODES.includes(
+        existing as (typeof TRANSPORTATION_MODES)[number]
+      )
+    ) {
+      return existing;
+    }
+    return existing ? 'OTHER' : TRANSPORTATION_MODES[0];
+  });
+  const [customTransportMode, setCustomTransportMode] = useState<string>(() => {
+    const todayPlan = plans.find((p) => p.planDate === todayStr);
+    const existing = (todayPlan?.transportationMode || '').trim().toUpperCase();
+    if (
+      existing &&
+      !TRANSPORTATION_MODES.includes(
+        existing as (typeof TRANSPORTATION_MODES)[number]
+      )
+    ) {
+      return existing;
+    }
+    return '';
+  });
+  const [transportRateInput, setTransportRateInput] = useState<string>(() => {
+    const todayPlan = plans.find((p) => p.planDate === todayStr);
+    return todayPlan?.transportationRate && todayPlan.transportationRate > 0
+      ? String(todayPlan.transportationRate)
+      : '';
+  });
+  const [mealAllowanceInput, setMealAllowanceInput] = useState<string>(() => {
+    const todayPlan = plans.find((p) => p.planDate === todayStr);
+    return todayPlan?.mealAllowance && todayPlan.mealAllowance > 0
+      ? String(todayPlan.mealAllowance)
+      : '';
+  });
+
+  const parsedTransportRate = useMemo(() => {
+    const num = Number.parseFloat(transportRateInput);
+    return Number.isFinite(num) && num >= 0 ? Math.min(50000, num) : 0;
+  }, [transportRateInput]);
+
+  const parsedMealAllowance = useMemo(() => {
+    const num = Number.parseFloat(mealAllowanceInput);
+    return Number.isFinite(num) && num >= 0 ? Math.min(50000, num) : 0;
+  }, [mealAllowanceInput]);
+
+  const estimatedDailyTotal = parsedTransportRate + parsedMealAllowance;
+
   const [selectedBarangay, setSelectedBarangay] = useState(() => {
     const todayPlan = plans.find((p) => p.planDate === todayStr);
     const matched = todayPlan ? matchBarangayFromLocation(todayPlan.location) : null;
@@ -165,7 +225,13 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
     [sortedPlans, selectedPlanId]
   );
 
-  const applyPlanToForm = (plan: { activity: string; location: string }) => {
+  const applyPlanToForm = (plan: {
+    activity: string;
+    location: string;
+    transportationMode?: string;
+    transportationRate?: number;
+    mealAllowance?: number;
+  }) => {
     const matchedBrgy = matchBarangayFromLocation(plan.location);
     if (matchedBrgy) {
       setSelectedBarangay(matchedBrgy);
@@ -177,6 +243,27 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
       setActivityType('Technical');
     }
     setDescription(plan.activity);
+
+    if (plan.transportationMode) {
+      const existingMode = plan.transportationMode.trim().toUpperCase();
+      if (
+        TRANSPORTATION_MODES.includes(
+          existingMode as (typeof TRANSPORTATION_MODES)[number]
+        )
+      ) {
+        setTransportModeSelect(existingMode);
+        setCustomTransportMode('');
+      } else {
+        setTransportModeSelect('OTHER');
+        setCustomTransportMode(existingMode);
+      }
+    }
+    if (plan.transportationRate !== undefined && plan.transportationRate > 0) {
+      setTransportRateInput(String(plan.transportationRate));
+    }
+    if (plan.mealAllowance !== undefined && plan.mealAllowance > 0) {
+      setMealAllowanceInput(String(plan.mealAllowance));
+    }
   };
 
   const handleSelectPlan = (planId: string) => {
@@ -187,6 +274,30 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
     const chosen = sortedPlans.find((p) => p.id === planId);
     if (chosen) {
       applyPlanToForm(chosen);
+    }
+  };
+
+  const handleSelectUnplannedMode = () => {
+    setEntryMode('unplanned');
+    setIsChangingPlan(false);
+    setPlanError('');
+    setPlanNotice('');
+    if (selectedPlanId) {
+      setSelectedPlanId('');
+      setDescription('');
+    }
+  };
+
+  const handleSelectPlannedMode = () => {
+    setEntryMode('planned');
+    setPlanError('');
+    setPlanNotice('');
+    if (!selectedPlanId && sortedPlans.length > 0) {
+      const todayPlan = sortedPlans.find((p) => p.planDate === todayStr) || sortedPlans[0];
+      if (todayPlan) {
+        setSelectedPlanId(todayPlan.id);
+        applyPlanToForm(todayPlan);
+      }
     }
   };
 
@@ -276,13 +387,6 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
     }
   };
 
-  const filteredBarangays = useMemo(() => {
-    const q = barangaySearch.trim().toLowerCase();
-    if (!q) return MAASIN_BARANGAYS;
-    return MAASIN_BARANGAYS.filter((b) =>
-      b.name.toLowerCase().includes(q)
-    );
-  }, [barangaySearch]);
 
   const stopCameraStream = () => {
     if (streamRef.current) {
@@ -502,6 +606,32 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
       setFormError('Please enter field activity notes.');
       return;
     }
+    const resolvedTransportMode =
+      transportModeSelect === 'OTHER'
+        ? customTransportMode.trim().toUpperCase().slice(0, 60)
+        : transportModeSelect;
+    if (transportModeSelect === 'OTHER' && resolvedTransportMode.length < 2) {
+      setFormError('Please specify the transportation mode.');
+      return;
+    }
+    if (
+      transportRateInput.trim() !== '' &&
+      (!Number.isFinite(Number.parseFloat(transportRateInput)) ||
+        Number.parseFloat(transportRateInput) < 0 ||
+        Number.parseFloat(transportRateInput) > 50000)
+    ) {
+      setFormError('Transportation rate must be between ₱0 and ₱50,000.');
+      return;
+    }
+    if (
+      mealAllowanceInput.trim() !== '' &&
+      (!Number.isFinite(Number.parseFloat(mealAllowanceInput)) ||
+        Number.parseFloat(mealAllowanceInput) < 0 ||
+        Number.parseFloat(mealAllowanceInput) > 50000)
+    ) {
+      setFormError('Meal allowance must be between ₱0 and ₱50,000.');
+      return;
+    }
     if (gpsStatus === 'acquiring') {
       setFormError(
         `GPS accuracy is still loading (target ≤ ±${TARGET_GPS_ACCURACY_METERS}m). Please wait a moment for satellite lock.`
@@ -545,6 +675,11 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
       capturedAtIso: stampedIso,
       imageData: photoDataUrl,
       queuedAtIso: new Date().toISOString(),
+      ...(resolvedTransportMode.length >= 2
+        ? { transportationMode: resolvedTransportMode }
+        : {}),
+      transportationRate: Math.round(parsedTransportRate * 100) / 100,
+      mealAllowance: Math.round(parsedMealAllowance * 100) / 100,
     };
 
     setSubmitting(true);
@@ -595,181 +730,250 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="overflow-y-auto p-5 space-y-5">
-          {/* Field Work Plan Selection & Change */}
-          <div className="p-3.5 rounded-2xl border border-teal-200 bg-teal-50/60 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <CalendarCheck2 className="w-4 h-4 text-teal-700 shrink-0" />
-                <span className="text-xs font-bold text-slate-900">
-                  Field Work Plan
+          {/* Entry Mode: Add Field Work (Unplanned) vs Change (Planned / From Plan) */}
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2.5" role="group" aria-label="Field work mode">
+              <button
+                type="button"
+                onClick={handleSelectUnplannedMode}
+                aria-pressed={entryMode === 'unplanned'}
+                className={`text-left p-3.5 rounded-2xl border transition-colors flex flex-col gap-1.5 min-h-[78px] ${
+                  entryMode === 'unplanned'
+                    ? 'border-teal-700 bg-teal-50 ring-1 ring-teal-700 text-teal-950'
+                    : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <PlusCircle
+                    className={`w-4 h-4 shrink-0 ${
+                      entryMode === 'unplanned' ? 'text-teal-700' : 'text-slate-500'
+                    }`}
+                  />
+                  <span className="text-xs sm:text-sm font-bold leading-tight">
+                    Add Field Work
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-600 leading-snug">
+                  Log unplanned field work
                 </span>
-              </div>
-              {!isChangingPlan && (
-                <button
-                  type="button"
-                  onClick={handleOpenChangePlan}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-700 bg-white text-xs font-semibold text-teal-800 hover:bg-teal-50 transition-colors shrink-0"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  Change
-                </button>
-              )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSelectPlannedMode}
+                aria-pressed={entryMode === 'planned'}
+                className={`text-left p-3.5 rounded-2xl border transition-colors flex flex-col gap-1.5 min-h-[78px] ${
+                  entryMode === 'planned'
+                    ? 'border-teal-700 bg-teal-50 ring-1 ring-teal-700 text-teal-950'
+                    : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <CalendarCheck2
+                    className={`w-4 h-4 shrink-0 ${
+                      entryMode === 'planned' ? 'text-teal-700' : 'text-slate-500'
+                    }`}
+                  />
+                  <span className="text-xs sm:text-sm font-bold leading-tight">
+                    Change
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-600 leading-snug">
+                  Choose or edit planned work
+                </span>
+              </button>
             </div>
 
-            {!isChangingPlan ? (
-              <div className="space-y-2">
-                <select
-                  value={selectedPlanId}
-                  onChange={(e) => handleSelectPlan(e.target.value)}
-                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
-                >
-                  <option value="">
-                    {sortedPlans.length > 0
-                      ? '-- Select from Field Work Plan (or click Change) --'
-                      : '-- No Field Work Plan yet (click Change to add) --'}
-                  </option>
-                  {sortedPlans.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.planDate === todayStr ? 'Today' : p.planDate} ·{' '}
-                      {formatPlanTimeRange(p.planTime, p.planTimeOut)} — {p.activity} ({p.location})
-                    </option>
-                  ))}
-                </select>
-
-                {selectedPlan && (
-                  <div className="text-[11px] text-slate-700 bg-white border border-teal-100 rounded-xl px-3 py-2 space-y-0.5">
-                    <div className="font-semibold text-teal-900">
-                      {selectedPlan.planDate} ·{' '}
-                      {formatPlanTimeRange(selectedPlan.planTime, selectedPlan.planTimeOut)} ·{' '}
-                      {selectedPlan.location}
-                    </div>
-                    <div className="text-slate-600">{selectedPlan.activity}</div>
+            {entryMode === 'planned' && (
+              <div className="p-3.5 rounded-2xl border border-teal-200 bg-teal-50/60 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CalendarCheck2 className="w-4 h-4 text-teal-700 shrink-0" />
+                    <span className="text-xs font-bold text-slate-900">
+                      Logged Field Work Plans
+                    </span>
                   </div>
-                )}
-
-                {planNotice && (
-                  <div className="text-[11px] font-medium text-emerald-800">
-                    {planNotice}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="bg-white border border-teal-200 rounded-xl p-3.5 space-y-3">
-                <div className="text-xs font-semibold text-slate-900">
-                  {selectedPlan ? 'Change Selected Field Work Plan' : 'Add / Change Field Work Plan'}
+                  {!isChangingPlan && (
+                    <button
+                      type="button"
+                      onClick={handleOpenChangePlan}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-teal-700 bg-white text-xs font-semibold text-teal-800 hover:bg-teal-50 transition-colors shrink-0"
+                    >
+                      <Edit3 className="w-3.5 h-3.5" />
+                      {selectedPlan ? 'Edit Plan' : 'New Plan'}
+                    </button>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Date
-                    </label>
-                    <input
-                      type="date"
-                      value={draftPlanDate}
-                      onChange={(e) => setDraftPlanDate(e.target.value)}
-                      className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Time In
-                    </label>
-                    <input
-                      type="time"
-                      value={draftPlanTime}
-                      onChange={(e) => setDraftPlanTime(e.target.value)}
-                      className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                      Time Out
-                    </label>
-                    <input
-                      type="time"
-                      value={draftPlanTimeOut}
-                      onChange={(e) => setDraftPlanTimeOut(e.target.value)}
-                      className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Activity
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={300}
-                    value={draftPlanActivity}
-                    onChange={(e) => setDraftPlanActivity(e.target.value)}
-                    placeholder="Planned field activity..."
-                    className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-700 mb-1">
-                    Location
-                  </label>
-                  <select
-                    value={
-                      MAASIN_BARANGAYS.some(
-                        (b) => `Brgy. ${b.name}` === draftPlanLocation
-                      )
-                        ? draftPlanLocation
-                        : ''
-                    }
-                    onChange={(e) => {
-                      if (e.target.value) setDraftPlanLocation(e.target.value);
-                    }}
-                    className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2 text-xs text-slate-900 bg-slate-50 mb-1.5"
-                  >
-                    <option value="">Quick-pick Maasin City Barangay...</option>
-                    {MAASIN_BARANGAYS.map((b) => (
-                      <option key={b.name} value={`Brgy. ${b.name}`}>
-                        Brgy. {b.name}
+                {!isChangingPlan ? (
+                  <div className="space-y-2">
+                    <select
+                      value={selectedPlanId}
+                      onChange={(e) => handleSelectPlan(e.target.value)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                    >
+                      <option value="">
+                        {sortedPlans.length > 0
+                          ? '-- Select from Field Work Plan --'
+                          : '-- No Field Work Plan yet (tap New Plan) --'}
                       </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    maxLength={150}
-                    value={draftPlanLocation}
-                    onChange={(e) => setDraftPlanLocation(e.target.value)}
-                    placeholder="Barangay or exact venue..."
-                    className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900"
-                  />
-                </div>
+                      {sortedPlans.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.planDate === todayStr ? 'Today' : p.planDate} ·{' '}
+                          {formatPlanTimeRange(p.planTime, p.planTimeOut)} — {p.activity} ({p.location})
+                        </option>
+                      ))}
+                    </select>
 
-                {planError && (
-                  <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
-                    {planError}
+                    {selectedPlan && (
+                      <div className="text-[11px] text-slate-700 bg-white border border-teal-100 rounded-xl px-3 py-2 space-y-0.5">
+                        <div className="font-semibold text-teal-900">
+                          {selectedPlan.planDate} ·{' '}
+                          {formatPlanTimeRange(selectedPlan.planTime, selectedPlan.planTimeOut)} ·{' '}
+                          {selectedPlan.location}
+                        </div>
+                        <div className="text-slate-600">{selectedPlan.activity}</div>
+                        {(selectedPlan.transportationMode ||
+                          (selectedPlan.transportationRate ?? 0) > 0 ||
+                          (selectedPlan.mealAllowance ?? 0) > 0) && (
+                          <div className="text-[10.5px] text-teal-800 font-medium tabular-nums pt-0.5">
+                            {selectedPlan.transportationMode || 'Transport'}
+                            {(selectedPlan.transportationRate ?? 0) > 0
+                              ? ` · Rate ₱${selectedPlan.transportationRate!.toFixed(2)}`
+                              : ''}
+                            {(selectedPlan.mealAllowance ?? 0) > 0
+                              ? ` · Meal ₱${selectedPlan.mealAllowance!.toFixed(2)}`
+                              : ''}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {planNotice && (
+                      <div className="text-[11px] font-medium text-emerald-800">
+                        {planNotice}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="bg-white border border-teal-200 rounded-xl p-3.5 space-y-3">
+                    <div className="text-xs font-semibold text-slate-900">
+                      {selectedPlan ? 'Change Selected Field Work Plan' : 'Add New Field Work Plan'}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Date
+                        </label>
+                        <input
+                          type="date"
+                          value={draftPlanDate}
+                          onChange={(e) => setDraftPlanDate(e.target.value)}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Time In
+                        </label>
+                        <input
+                          type="time"
+                          value={draftPlanTime}
+                          onChange={(e) => setDraftPlanTime(e.target.value)}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                          Time Out
+                        </label>
+                        <input
+                          type="time"
+                          value={draftPlanTimeOut}
+                          onChange={(e) => setDraftPlanTimeOut(e.target.value)}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900 tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Activity
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={300}
+                        value={draftPlanActivity}
+                        onChange={(e) => setDraftPlanActivity(e.target.value)}
+                        placeholder="Planned field activity..."
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                        Location
+                      </label>
+                      <select
+                        value={
+                          MAASIN_BARANGAYS.some(
+                            (b) => `Brgy. ${b.name}` === draftPlanLocation
+                          )
+                            ? draftPlanLocation
+                            : ''
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) setDraftPlanLocation(e.target.value);
+                        }}
+                        className="w-full min-h-[36px] rounded-lg border border-slate-300 px-2 text-xs text-slate-900 bg-slate-50 mb-1.5"
+                      >
+                        <option value="">Quick-pick Maasin City Barangay...</option>
+                        {MAASIN_BARANGAYS.map((b) => (
+                          <option key={b.name} value={`Brgy. ${b.name}`}>
+                            Brgy. {b.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        maxLength={150}
+                        value={draftPlanLocation}
+                        onChange={(e) => setDraftPlanLocation(e.target.value)}
+                        placeholder="Barangay or exact venue..."
+                        className="w-full min-h-[38px] rounded-lg border border-slate-300 px-2.5 text-xs text-slate-900"
+                      />
+                    </div>
+
+                    {planError && (
+                      <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                        {planError}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsChangingPlan(false);
+                          setPlanError('');
+                        }}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingPlan}
+                        onClick={handleSavePlanChange}
+                        className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-50"
+                      >
+                        {savingPlan && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        Save Plan Change
+                      </button>
+                    </div>
                   </div>
                 )}
-
-                <div className="flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsChangingPlan(false);
-                      setPlanError('');
-                    }}
-                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingPlan}
-                    onClick={handleSavePlanChange}
-                    className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-semibold hover:bg-teal-800 disabled:opacity-50"
-                  >
-                    {savingPlan && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    Save Plan Change
-                  </button>
-                </div>
               </div>
             )}
           </div>
@@ -785,26 +989,14 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
               </span>
             </div>
 
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={barangaySearch}
-                onChange={(e) => setBarangaySearch(e.target.value)}
-                placeholder="Search any of the 70 Maasin City barangays..."
-                className="w-full min-h-[44px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
-              />
-            </div>
-
             <select
-              size={4}
               value={selectedBarangay}
               onChange={(e) => setSelectedBarangay(e.target.value)}
-              className="w-full rounded-xl border border-slate-300 p-2 text-sm text-slate-900 bg-slate-50 focus:outline-none focus:ring-2 focus:ring-teal-600"
+              className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
             >
-              {filteredBarangays.map((b) => (
-                <option key={b.name} value={b.name} className="py-1.5 px-2 rounded-lg">
-                  {b.name}
+              {MAASIN_BARANGAYS.map((b) => (
+                <option key={b.name} value={b.name}>
+                  Brgy. {b.name}
                 </option>
               ))}
             </select>
@@ -853,6 +1045,103 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
               placeholder="Describe inspection findings, households assisted, or site status..."
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
             />
+          </div>
+
+          {/* Transportation & Meal Allowance Card */}
+          <div className="p-4 rounded-2xl border border-teal-200 bg-teal-50/50 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Car className="w-4 h-4 text-teal-700 shrink-0" />
+                <span className="text-xs font-bold text-slate-900">
+                  Transportation &amp; Meal Allowance
+                </span>
+              </div>
+              {estimatedDailyTotal > 0 && (
+                <span className="text-xs font-bold text-teal-900 tabular-nums">
+                  Total: ₱{' '}
+                  {estimatedDailyTotal.toLocaleString('en-PH', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                Transportation Mode
+              </label>
+              <select
+                value={transportModeSelect}
+                onChange={(e) => setTransportModeSelect(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+              >
+                {TRANSPORTATION_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {mode}
+                  </option>
+                ))}
+                <option value="OTHER">Other (Specify)</option>
+              </select>
+              {transportModeSelect === 'OTHER' && (
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={customTransportMode}
+                  onChange={(e) => setCustomTransportMode(e.target.value)}
+                  placeholder="Enter transportation mode..."
+                  className="mt-2 w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-teal-600"
+                />
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                  Rate (₱)
+                </label>
+                <div className="relative">
+                  <span className="text-xs font-semibold text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none">
+                    ₱
+                  </span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="50000"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={transportRateInput}
+                    onChange={(e) => setTransportRateInput(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full min-h-[44px] pl-7 pr-3 py-2 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-800 mb-1.5">
+                  Meal Allowance (₱)
+                </label>
+                <div className="relative">
+                  <Utensils className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="number"
+                    min="0"
+                    max="50000"
+                    step="0.01"
+                    inputMode="decimal"
+                    value={mealAllowanceInput}
+                    onChange={(e) => setMealAllowanceInput(e.target.value)}
+                    placeholder="0.00"
+                    className="w-full min-h-[44px] pl-8 pr-3 py-2 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-600">
+              Automatically fills your Itinerary / DTR Form for this date.
+            </p>
           </div>
 
           {/* Camera & Embedded GPS Section */}

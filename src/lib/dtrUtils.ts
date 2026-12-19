@@ -83,6 +83,53 @@ export function buildWorkerDtrRows(
       .filter((a) => a.activityDate === dateStr)
       .sort((a, b) => a.timeLogged.localeCompare(b.timeLogged));
 
+    const dayPlans = workerPlans
+      .filter((p) => p.planDate === dateStr)
+      .sort((a, b) => a.planTime.localeCompare(b.planTime));
+
+    const hasPlan = dayPlans.length > 0;
+    const planModes = Array.from(
+      new Set(
+        dayPlans
+          .map((p) => (p.transportationMode || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const transportationMode = planModes.join(' / ');
+    const transportationRate =
+      Math.round(
+        dayPlans.reduce(
+          (sum, p) =>
+            sum +
+            (typeof p.transportationRate === 'number' &&
+            Number.isFinite(p.transportationRate) &&
+            p.transportationRate >= 0
+              ? p.transportationRate
+              : 0),
+          0
+        ) * 100
+      ) / 100;
+    const mealAllowance =
+      Math.round(
+        dayPlans.reduce(
+          (sum, p) =>
+            sum +
+            (typeof p.mealAllowance === 'number' &&
+            Number.isFinite(p.mealAllowance) &&
+            p.mealAllowance >= 0
+              ? p.mealAllowance
+              : 0),
+          0
+        ) * 100
+      ) / 100;
+    const totalClaim = Math.round((transportationRate + mealAllowance) * 100) / 100;
+
+    const latestPlanOut = dayPlans
+      .map((p) => p.planTimeOut || '')
+      .filter((t) => /^\d{2}:\d{2}$/.test(t))
+      .sort()
+      .pop();
+
     if (dayLogs.length === 0) {
       rows.push({
         day,
@@ -91,21 +138,22 @@ export function buildWorkerDtrRows(
         barangays: [],
         activityCount: 0,
         activityDescriptions: '',
-        departureTime: '',
-        arrivalTime: '',
+        departureTime: dayPlans[0]?.planTime || '',
+        arrivalTime: latestPlanOut || '',
         gpsStamps: [],
+        transportationMode,
+        transportationRate,
+        mealAllowance,
+        totalClaim,
+        hasPlan,
         verifiedCount: 0,
         unverifiedActivityIds: [],
         verificationState: 'empty',
-        remarks: '',
+        remarks: hasPlan ? 'Planned (Awaiting Log)' : '',
         entries: [],
       });
       continue;
     }
-
-    const dayPlans = workerPlans
-      .filter((p) => p.planDate === dateStr)
-      .sort((a, b) => a.planTime.localeCompare(b.planTime));
 
     const barangays = Array.from(new Set(dayLogs.map((l) => l.barangay)));
     const activityDescriptions = dayLogs
@@ -113,11 +161,6 @@ export function buildWorkerDtrRows(
       .join(' | ');
 
     const departureTime = dayLogs[0].timeLogged || dayPlans[0]?.planTime || '';
-    const latestPlanOut = dayPlans
-      .map((p) => p.planTimeOut || '')
-      .filter((t) => /^\d{2}:\d{2}$/.test(t))
-      .sort()
-      .pop();
     const arrivalTime =
       dayLogs.length > 1
         ? dayLogs[dayLogs.length - 1].timeLogged
@@ -137,6 +180,59 @@ export function buildWorkerDtrRows(
     const unverifiedActivityIds = dayLogs
       .filter((l) => l.verificationStatus !== 'verified')
       .map((l) => l.id);
+
+    const logModes = Array.from(
+      new Set(
+        dayLogs
+          .map((l) => (l.transportationMode || '').trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const hasLogRate = dayLogs.some(
+      (l) =>
+        typeof l.transportationRate === 'number' &&
+        Number.isFinite(l.transportationRate) &&
+        l.transportationRate > 0
+    );
+    const hasLogMeal = dayLogs.some(
+      (l) =>
+        typeof l.mealAllowance === 'number' &&
+        Number.isFinite(l.mealAllowance) &&
+        l.mealAllowance > 0
+    );
+    const logRate =
+      Math.round(
+        dayLogs.reduce(
+          (sum, l) =>
+            sum +
+            (typeof l.transportationRate === 'number' &&
+            Number.isFinite(l.transportationRate) &&
+            l.transportationRate >= 0
+              ? l.transportationRate
+              : 0),
+          0
+        ) * 100
+      ) / 100;
+    const logMeal =
+      Math.round(
+        dayLogs.reduce(
+          (sum, l) =>
+            sum +
+            (typeof l.mealAllowance === 'number' &&
+            Number.isFinite(l.mealAllowance) &&
+            l.mealAllowance >= 0
+              ? l.mealAllowance
+              : 0),
+          0
+        ) * 100
+      ) / 100;
+
+    const resolvedTransportationMode =
+      logModes.length > 0 ? logModes.join(' / ') : transportationMode;
+    const resolvedTransportationRate = hasLogRate ? logRate : transportationRate;
+    const resolvedMealAllowance = hasLogMeal ? logMeal : mealAllowance;
+    const resolvedTotalClaim =
+      Math.round((resolvedTransportationRate + resolvedMealAllowance) * 100) / 100;
 
     const verificationState: DtrDayRow['verificationState'] =
       verifiedCount === dayLogs.length
@@ -181,6 +277,11 @@ export function buildWorkerDtrRows(
       departureTime,
       arrivalTime,
       gpsStamps,
+      transportationMode: resolvedTransportationMode,
+      transportationRate: resolvedTransportationRate,
+      mealAllowance: resolvedMealAllowance,
+      totalClaim: resolvedTotalClaim,
+      hasPlan,
       verifiedCount,
       unverifiedActivityIds,
       verificationState,

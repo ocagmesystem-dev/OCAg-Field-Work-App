@@ -5,6 +5,7 @@ import {
   Download,
   Loader2,
   Printer,
+  RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
@@ -32,6 +33,7 @@ interface DtrFormViewProps {
 interface DayClaimOverride {
   dep?: string;
   arr?: string;
+  mode?: string;
   rate?: string;
   meal?: string;
 }
@@ -147,7 +149,7 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
       appendix: saved.appendix ?? '',
       cityProvince: saved.cityProvince ?? 'MAASIN CITY, SO. LEYTE',
       authorizedBy: saved.authorizedBy ?? 'CITY MAYOR',
-      transportMode: saved.transportMode ?? 'MOTORCYCLE',
+      transportMode: saved.transportMode ?? '',
       certifyingOfficer: saved.certifyingOfficer ?? 'ENGR. JULIUS B. MONGE',
       certifyingTitle: saved.certifyingTitle ?? 'CITY AGRICULTURIST',
       claimantLabel: worker.fullName.toUpperCase(),
@@ -246,15 +248,80 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
     [rows]
   );
 
-  const grandTotalClaim = useMemo(
-    () =>
-      rows.reduce((sum, row) => {
-        const claim = dayClaims[row.day];
-        const rowTotal = parseAmount(claim?.rate) + parseAmount(claim?.meal);
-        return sum + rowTotal;
-      }, 0),
-    [rows, dayClaims]
+  const hasManualOverrides = Object.keys(dayClaims).length > 0;
+
+  const handleResetToPlanValues = () => {
+    setDayClaims({});
+    try {
+      localStorage.removeItem(getClaimStorageKey(worker.uid, ym));
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const getResolvedRowValues = (row: (typeof rows)[number]) => {
+    const claim = dayClaims[row.day] || {};
+    const depValue = claim.dep !== undefined ? claim.dep : row.departureTime;
+    const arrValue = claim.arr !== undefined ? claim.arr : row.arrivalTime;
+    const defaultPlanOrFallbackMode =
+      row.transportationMode ||
+      (row.hasPlan || row.activityCount > 0 ? meta.transportMode.trim() : '');
+    const modeValue =
+      claim.mode !== undefined ? claim.mode : defaultPlanOrFallbackMode;
+    const rateNum =
+      claim.rate !== undefined ? parseAmount(claim.rate) : row.transportationRate;
+    const mealNum =
+      claim.meal !== undefined ? parseAmount(claim.meal) : row.mealAllowance;
+    const rateInputValue =
+      claim.rate !== undefined
+        ? claim.rate
+        : row.transportationRate > 0
+          ? row.transportationRate.toFixed(2)
+          : '';
+    const mealInputValue =
+      claim.meal !== undefined
+        ? claim.meal
+        : row.mealAllowance > 0
+          ? row.mealAllowance.toFixed(2)
+          : '';
+    const rowTotal = rateNum + mealNum;
+    return {
+      depValue,
+      arrValue,
+      modeValue,
+      rateNum,
+      mealNum,
+      rateInputValue,
+      mealInputValue,
+      rowTotal,
+    };
+  };
+
+  const autoFilledPlanDays = useMemo(
+    () => rows.filter((r) => r.hasPlan).length,
+    [rows]
   );
+
+  const { totalRateClaim, totalMealClaim, grandTotalClaim } = useMemo(() => {
+    let rateSum = 0;
+    let mealSum = 0;
+    for (const row of rows) {
+      const claim = dayClaims[row.day] || {};
+      const rateNum =
+        claim.rate !== undefined
+          ? parseAmount(claim.rate)
+          : row.transportationRate;
+      const mealNum =
+        claim.meal !== undefined ? parseAmount(claim.meal) : row.mealAllowance;
+      rateSum += rateNum;
+      mealSum += mealNum;
+    }
+    return {
+      totalRateClaim: rateSum,
+      totalMealClaim: mealSum,
+      grandTotalClaim: rateSum + mealSum,
+    };
+  }, [rows, dayClaims]);
 
   const handleVerifyDay = async (day: number, activityIds: string[]) => {
     if (!canVerify || activityIds.length === 0) return;
@@ -314,27 +381,36 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
       'REMARKS',
     ];
     const csvRows = rows.map((r) => {
-      const claim = dayClaims[r.day] || {};
-      const dep = claim.dep !== undefined ? claim.dep : r.departureTime;
-      const arr = claim.arr !== undefined ? claim.arr : r.arrivalTime;
-      const rateNum = parseAmount(claim.rate);
-      const mealNum = parseAmount(claim.meal);
-      const totalNum = rateNum + mealNum;
+      const resolved = getResolvedRowValues(r);
       return [
         r.day,
         r.barangays.join(', '),
         r.activityDescriptions,
         meta.authorizedBy,
-        dep,
-        arr,
+        resolved.depValue,
+        resolved.arrValue,
         r.gpsStamps.join(' | '),
-        meta.transportMode,
-        rateNum > 0 ? rateNum.toFixed(2) : '',
-        mealNum > 0 ? mealNum.toFixed(2) : '',
-        totalNum > 0 ? totalNum.toFixed(2) : '',
+        resolved.modeValue,
+        resolved.rateNum > 0 ? resolved.rateNum.toFixed(2) : '',
+        resolved.mealNum > 0 ? resolved.mealNum.toFixed(2) : '',
+        resolved.rowTotal > 0 ? resolved.rowTotal.toFixed(2) : '',
         r.remarks,
       ];
     });
+    csvRows.push([
+      'TOTAL',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      totalRateClaim > 0 ? totalRateClaim.toFixed(2) : '',
+      totalMealClaim > 0 ? totalMealClaim.toFixed(2) : '',
+      grandTotalClaim > 0 ? grandTotalClaim.toFixed(2) : '',
+      '',
+    ]);
     downloadCsv(
       `Itinerary_Daily_Activities_${worker.employeeId}_${ym}.csv`,
       headers,
@@ -372,10 +448,18 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                 {weekendExcludedCount === 1 ? '' : 's'} omitted
               </span>
             )}
+            {autoFilledPlanDays > 0 && (
+              <span className="text-teal-800 font-medium">
+                {' · '}
+                Auto-filled from {autoFilledPlanDays} plan day
+                {autoFilledPlanDays === 1 ? '' : 's'}
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-slate-500">
-            Saturdays &amp; Sundays excluded · Landscape print ready · Click
-            RATE, MEAL ALLOW., or TIME cells to fill travel claim amounts
+            Saturdays &amp; Sundays excluded · Auto-populated from Field Work
+            logs &amp; plans · Click MODE, RATE, MEAL ALLOW., or TIME cells to
+            override
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -392,6 +476,16 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                 <CheckCircle2 className="w-3.5 h-3.5" />
               )}
               Verify All ({allUnverifiedIds.length})
+            </button>
+          )}
+          {hasManualOverrides && (
+            <button
+              type="button"
+              onClick={handleResetToPlanValues}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 text-xs font-medium hover:bg-amber-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset to Plan Values
             </button>
           )}
           <button
@@ -464,12 +558,13 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
           </label>
           <label className="space-y-1">
             <span className="block font-semibold text-slate-700">
-              Transportation Mode (Vertical)
+              Default Transport Mode (Fallback)
             </span>
             <input
               type="text"
               value={meta.transportMode}
               onChange={(e) => updateMeta('transportMode', e.target.value)}
+              placeholder="Optional fallback if plan has none"
               className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900"
             />
           </label>
@@ -604,17 +699,17 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
           <table className="w-full border-collapse table-fixed font-[Arial,Helvetica,sans-serif] text-[#111111]">
             <colgroup>
               <col className="w-[3.5%]" />
-              <col className="w-[11%]" />
-              <col className="w-[19.5%]" />
+              <col className="w-[10.5%]" />
+              <col className="w-[18%]" />
               <col className="w-[5.5%]" />
               <col className="w-[4.5%]" />
               <col className="w-[4.5%]" />
-              <col className="w-[15%]" />
-              <col className="w-[5.5%]" />
-              <col className="w-[4.5%]" />
+              <col className="w-[14%]" />
+              <col className="w-[7.5%]" />
               <col className="w-[5%]" />
               <col className="w-[5.5%]" />
-              <col className="w-[16%]" />
+              <col className="w-[6%]" />
+              <col className="w-[15.5%]" />
             </colgroup>
             <thead>
               <tr>
@@ -696,18 +791,26 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
             </thead>
             <tbody>
               {rows.map((row, idx) => {
-                const claim = dayClaims[row.day] || {};
-                const depValue =
-                  claim.dep !== undefined ? claim.dep : row.departureTime;
-                const arrValue =
-                  claim.arr !== undefined ? claim.arr : row.arrivalTime;
-                const rateValue = claim.rate ?? '';
-                const mealValue = claim.meal ?? '';
-                const rowTotal =
-                  parseAmount(rateValue) + parseAmount(mealValue);
+                const {
+                  depValue,
+                  arrValue,
+                  modeValue,
+                  rateNum,
+                  mealNum,
+                  rateInputValue,
+                  mealInputValue,
+                  rowTotal,
+                } = getResolvedRowValues(row);
 
                 return (
-                  <tr key={row.day} className="align-middle">
+                  <tr
+                    key={row.day}
+                    className={`align-middle ${
+                      row.hasPlan && row.activityCount === 0
+                        ? 'bg-teal-50/35 print:bg-transparent'
+                        : ''
+                    }`}
+                  >
                     {/* DATE (Weekday only, right-aligned Times New Roman) */}
                     <td className="border border-[#222222] px-1 py-0.5 text-right font-['Times_New_Roman',Times,serif] text-[11px] h-[20px] tabular-nums">
                       {row.day}
@@ -791,17 +894,21 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                       )}
                     </td>
 
-                    {/* TRANSPORTATION - MODE (Vertical merged across all weekday rows) */}
-                    {idx === 0 && (
-                      <td
-                        rowSpan={rows.length}
-                        className="border border-[#222222] text-center p-0 align-middle"
-                      >
-                        <div className="itinerary-vertical-text font-['Times_New_Roman',Times,serif] font-bold text-[26px] tracking-[2px] uppercase">
-                          {meta.transportMode}
-                        </div>
-                      </td>
-                    )}
+                    {/* TRANSPORTATION - MODE (Auto-filled per row from Field Work Plan, editable) */}
+                    <td className="border border-[#222222] px-0.5 py-0.5 text-center text-[9px] leading-tight uppercase break-words">
+                      <input
+                        type="text"
+                        aria-label={`Transportation mode for day ${row.day}`}
+                        value={modeValue}
+                        onChange={(e) =>
+                          updateDayClaim(row.day, 'mode', e.target.value)
+                        }
+                        className="no-print w-full bg-transparent text-center text-[9px] uppercase focus:outline-none focus:bg-amber-50 rounded"
+                      />
+                      <span className="hidden print:inline uppercase">
+                        {modeValue}
+                      </span>
+                    </td>
 
                     {/* TRANSPORTATION - RATE */}
                     <td className="border border-[#222222] px-0.5 py-0.5 text-right text-[9.5px] tabular-nums">
@@ -809,14 +916,14 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                         type="text"
                         inputMode="decimal"
                         aria-label={`Transportation rate for day ${row.day}`}
-                        value={rateValue}
+                        value={rateInputValue}
                         onChange={(e) =>
                           updateDayClaim(row.day, 'rate', e.target.value)
                         }
                         className="no-print w-full bg-transparent text-right text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
                       />
                       <span className="hidden print:inline">
-                        {formatCurrencyCell(parseAmount(rateValue))}
+                        {formatCurrencyCell(rateNum)}
                       </span>
                     </td>
 
@@ -826,14 +933,14 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                         type="text"
                         inputMode="decimal"
                         aria-label={`Meal allowance for day ${row.day}`}
-                        value={mealValue}
+                        value={mealInputValue}
                         onChange={(e) =>
                           updateDayClaim(row.day, 'meal', e.target.value)
                         }
                         className="no-print w-full bg-transparent text-right text-[9.5px] focus:outline-none focus:bg-amber-50 rounded"
                       />
                       <span className="hidden print:inline">
-                        {formatCurrencyCell(parseAmount(mealValue))}
+                        {formatCurrencyCell(mealNum)}
                       </span>
                     </td>
 
@@ -842,7 +949,7 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                       {formatCurrencyCell(rowTotal)}
                     </td>
 
-                    {/* REMARKS (Dedicated to Verification Status & Admin Verify Action) */}
+                    {/* REMARKS (Verification Status, Planned Status & Admin Verify Action) */}
                     <td className="border border-[#222222] px-1 py-0.5 text-[9.5px] leading-tight break-words">
                       {row.activityCount > 0 ? (
                         <div className="flex items-center justify-between gap-1">
@@ -876,6 +983,10 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                             </button>
                           )}
                         </div>
+                      ) : row.hasPlan ? (
+                        <span className="italic text-teal-800 print:text-[#444444]">
+                          {row.remarks || 'Planned (Awaiting Log)'}
+                        </span>
                       ) : (
                         ''
                       )}
@@ -884,6 +995,28 @@ export const DtrFormView: React.FC<DtrFormViewProps> = ({
                 );
               })}
             </tbody>
+            <tfoot>
+              <tr className="bg-slate-50 font-bold print:bg-transparent">
+                <td
+                  colSpan={8}
+                  className="border border-[#222222] px-2 py-1 text-right text-[10px] uppercase tracking-wide"
+                >
+                  Total
+                </td>
+                <td className="border border-[#222222] px-1 py-1 text-right text-[9.5px] tabular-nums">
+                  {formatCurrencyCell(totalRateClaim)}
+                </td>
+                <td className="border border-[#222222] px-1 py-1 text-right text-[9.5px] tabular-nums">
+                  {formatCurrencyCell(totalMealClaim)}
+                </td>
+                <td className="border border-[#222222] px-1 py-1 text-right text-[9.5px] tabular-nums">
+                  {formatCurrencyCell(grandTotalClaim)}
+                </td>
+                <td className="border border-[#222222] px-1 py-1 text-[9px] text-slate-600 print:text-[#111111]">
+                  {grandTotalClaim > 0 ? 'Auto-computed' : ''}
+                </td>
+              </tr>
+            </tfoot>
           </table>
 
           {/* Official 3-Column Footer */}

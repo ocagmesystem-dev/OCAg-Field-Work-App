@@ -238,6 +238,12 @@ export function updatePendingPlanError(
   }
 }
 
+function sanitizePlanAmount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
+  const clamped = Math.min(50000, Math.max(0, value));
+  return Math.round(clamped * 100) / 100;
+}
+
 export function updatePendingPlan(
   uid: string,
   planId: string,
@@ -247,9 +253,15 @@ export function updatePendingPlan(
     planTimeOut?: string;
     activity: string;
     location: string;
+    transportationMode?: string;
+    transportationRate?: number;
+    mealAllowance?: number;
   }
 ): void {
   try {
+    const cleanMode = updates.transportationMode?.trim().slice(0, 60);
+    const cleanRate = sanitizePlanAmount(updates.transportationRate);
+    const cleanMeal = sanitizePlanAmount(updates.mealAllowance);
     const updated = getPendingPlans(uid).map((p) =>
       p.id === planId
         ? {
@@ -261,6 +273,11 @@ export function updatePendingPlan(
               : {}),
             activity: updates.activity.trim().slice(0, 300),
             location: updates.location.trim().slice(0, 150),
+            ...(cleanMode && cleanMode.length >= 2
+              ? { transportationMode: cleanMode }
+              : {}),
+            ...(cleanRate !== undefined ? { transportationRate: cleanRate } : {}),
+            ...(cleanMeal !== undefined ? { mealAllowance: cleanMeal } : {}),
           }
         : p
     );
@@ -1435,6 +1452,18 @@ export async function uploadFieldActivityWithPhoto(
     ) {
       pendingPayload.department = effectiveDepartment;
     }
+    const cleanTransportMode = activity.transportationMode?.trim().toUpperCase().slice(0, 60);
+    const cleanTransportRate = sanitizePlanAmount(activity.transportationRate);
+    const cleanMealAllowance = sanitizePlanAmount(activity.mealAllowance);
+    if (cleanTransportMode && cleanTransportMode.length >= 2) {
+      pendingPayload.transportationMode = cleanTransportMode;
+    }
+    if (cleanTransportRate !== undefined) {
+      pendingPayload.transportationRate = cleanTransportRate;
+    }
+    if (cleanMealAllowance !== undefined) {
+      pendingPayload.mealAllowance = cleanMealAllowance;
+    }
 
     try {
       await withTimeout(
@@ -2100,6 +2129,9 @@ export async function createFieldWorkPlan(plan: FieldWorkPlan): Promise<void> {
     plan.planTimeOut && /^\d{2}:\d{2}$/.test(plan.planTimeOut)
       ? plan.planTimeOut
       : undefined;
+  const cleanMode = plan.transportationMode?.trim().slice(0, 60);
+  const cleanRate = sanitizePlanAmount(plan.transportationRate);
+  const cleanMeal = sanitizePlanAmount(plan.mealAllowance);
   try {
     const payload: Record<string, unknown> = {
       id: plan.id,
@@ -2118,6 +2150,15 @@ export async function createFieldWorkPlan(plan: FieldWorkPlan): Promise<void> {
     }
     if (cleanDepartment && cleanDepartment.length >= 2) {
       payload.department = cleanDepartment;
+    }
+    if (cleanMode && cleanMode.length >= 2) {
+      payload.transportationMode = cleanMode;
+    }
+    if (cleanRate !== undefined) {
+      payload.transportationRate = cleanRate;
+    }
+    if (cleanMeal !== undefined) {
+      payload.mealAllowance = cleanMeal;
     }
     await setDoc(doc(db, 'field_work_plans', plan.id), payload);
   } catch (error) {
@@ -2142,9 +2183,15 @@ export async function updateFieldWorkPlan(
     planTimeOut?: string;
     activity: string;
     location: string;
+    transportationMode?: string;
+    transportationRate?: number;
+    mealAllowance?: number;
   }
 ): Promise<void> {
   const path = `field_work_plans/${planId}`;
+  const cleanMode = updates.transportationMode?.trim().slice(0, 60);
+  const cleanRate = sanitizePlanAmount(updates.transportationRate);
+  const cleanMeal = sanitizePlanAmount(updates.mealAllowance);
   try {
     const updatePayload: Record<string, unknown> = {
       planDate: updates.planDate,
@@ -2155,6 +2202,15 @@ export async function updateFieldWorkPlan(
     };
     if (updates.planTimeOut && /^\d{2}:\d{2}$/.test(updates.planTimeOut)) {
       updatePayload.planTimeOut = updates.planTimeOut;
+    }
+    if (cleanMode && cleanMode.length >= 2) {
+      updatePayload.transportationMode = cleanMode;
+    }
+    if (cleanRate !== undefined) {
+      updatePayload.transportationRate = cleanRate;
+    }
+    if (cleanMeal !== undefined) {
+      updatePayload.mealAllowance = cleanMeal;
     }
     await updateDoc(doc(db, 'field_work_plans', planId), updatePayload);
   } catch (error) {
