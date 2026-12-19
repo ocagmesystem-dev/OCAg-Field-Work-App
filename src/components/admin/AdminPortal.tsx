@@ -353,13 +353,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     return resolveWorkerOffice(workerByUid.get(act.workerId)?.department);
   };
 
-  const resolvePlanOffice = (plan: FieldWorkPlan): string => {
-    if (isAssignedOffice(plan.department)) {
-      return plan.department!.trim();
-    }
-    return resolveWorkerOffice(workerByUid.get(plan.workerId)?.department);
-  };
-
   const officeFilteredWorkers = useMemo(() => {
     if (filterOffice === 'all') return workers;
     return workers.filter(

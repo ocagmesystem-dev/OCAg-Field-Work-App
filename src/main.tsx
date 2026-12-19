@@ -41,6 +41,19 @@ console.error = (...args: unknown[]) => {
     lastNonQuotaMapsErrorAt = Date.now();
     console.warn('Google Maps fallback activated:', msg);
     markMapsFallbackForOrigin();
+  } else if (
+    msg.includes('@firebase/firestore') &&
+    msg.includes('Detected an update time that is in the future:')
+  ) {
+    const match = msg.match(
+      /Detected an update time that is in the future:\s*(\d+)\s*>\s*(\d+)/
+    );
+    const skewMs = match ? Number(match[1]) - Number(match[2]) : Infinity;
+    if (Number.isFinite(skewMs) && skewMs >= 0 && skewMs <= 5000) {
+      console.warn('Firestore multi-tab clock skew (auto-recovered):', msg);
+    } else {
+      origConsoleError.apply(console, args);
+    }
   } else {
     origConsoleError.apply(console, args);
   }
