@@ -48,13 +48,43 @@ const PRIMARY_MAIN_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
 const BOOTSTRAP_ADMIN_EMAIL = PRIMARY_MAIN_ADMIN_EMAIL;
 const DEFAULT_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
-const configPath = path.resolve(
-  import.meta.dirname,
-  'firebase-applet-config.json'
-);
-const firebaseConfig = JSON.parse(
-  fs.readFileSync(configPath, 'utf8')
-) as FirebaseAppletConfig;
+function loadFirebaseServerConfig(): FirebaseAppletConfig {
+  const configPath = path.resolve(
+    import.meta.dirname,
+    'firebase-applet-config.json'
+  );
+  let fileConfig: Partial<FirebaseAppletConfig> = {};
+  if (fs.existsSync(configPath)) {
+    fileConfig = JSON.parse(
+      fs.readFileSync(configPath, 'utf8')
+    ) as Partial<FirebaseAppletConfig>;
+  }
+  const pick = (fileVal: string | undefined, ...envKeys: string[]) => {
+    const trimmed = typeof fileVal === 'string' ? fileVal.trim() : '';
+    if (trimmed) return trimmed;
+    for (const key of envKeys) {
+      const envVal = (process.env[key] || '').trim();
+      if (envVal) return envVal;
+    }
+    return '';
+  };
+  return {
+    projectId: pick(
+      fileConfig.projectId,
+      'FIREBASE_PROJECT_ID',
+      'VITE_FIREBASE_PROJECT_ID'
+    ),
+    apiKey: pick(fileConfig.apiKey, 'FIREBASE_API_KEY', 'VITE_FIREBASE_API_KEY'),
+    firestoreDatabaseId:
+      pick(
+        fileConfig.firestoreDatabaseId,
+        'FIREBASE_DATABASE_ID',
+        'VITE_FIREBASE_DATABASE_ID'
+      ) || '(default)',
+  };
+}
+
+const firebaseConfig = loadFirebaseServerConfig();
 
 const MAIN_ADMIN_EMAILS = new Set([PRIMARY_MAIN_ADMIN_EMAIL]);
 
@@ -420,6 +450,15 @@ async function verifyFirebaseUser(
     return { ok: false, status: 401, error: 'Invalid authentication token.' };
   }
 
+  if (!firebaseConfig.apiKey || !firebaseConfig.projectId) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'Firebase server configuration is missing. Set FIREBASE_PROJECT_ID and FIREBASE_API_KEY in environment variables.',
+    };
+  }
+
   const lookupUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
     firebaseConfig.apiKey
   )}`;
@@ -519,17 +558,25 @@ async function linkDrivePhotoToFirestoreActivity(params: {
       : `${DEFAULT_DRIVE_FOLDER_NAME}/${params.activityId}.jpg`
   ).slice(0, 300);
   const safeViewLink = (
-    params.driveWebViewLink.startsWith('https://drive.google.com/')
+    params.driveWebViewLink.startsWith('https://drive.google.com/') &&
+    params.driveWebViewLink.length >= 15
       ? params.driveWebViewLink
       : `https://drive.google.com/file/d/${params.driveFileId}/view`
   ).slice(0, 500);
   const safeImageUrl = (
     /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//.test(
       params.driveImageUrl
-    )
+    ) && params.driveImageUrl.length >= 15
       ? params.driveImageUrl
       : `https://drive.google.com/thumbnail?id=${params.driveFileId}&sz=w1600`
   ).slice(0, 500);
+
+  if (!isValidDriveId(params.driveFileId)) {
+    return {
+      ok: false,
+      error: 'Invalid Google Drive file ID returned from upload.',
+    };
+  }
 
   const fields: Record<string, { booleanValue?: boolean; stringValue?: string }> = {
     hasPhoto: { booleanValue: true },
@@ -552,54 +599,75 @@ async function linkDrivePhotoToFirestoreActivity(params: {
     fieldPaths.push('driveFolderId');
   }
 
-  try {
-    const res = await fetch(commitUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.idToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        writes: [
+  const payloadJson = JSON.stringify({
+    writes: [
+      {
+        update: {
+          name: documentName,
+          fields,
+        },
+        updateMask: { fieldPaths },
+        updateTransforms: [
           {
-            update: {
-              name: documentName,
-              fields,
-            },
-            updateMask: { fieldPaths },
-            updateTransforms: [
-              {
-                fieldPath: 'updatedAt',
-                setToServerValue: 'REQUEST_TIME',
-              },
-            ],
+            fieldPath: 'updatedAt',
+            setToServerValue: 'REQUEST_TIME',
           },
         ],
-      }),
-    });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => '');
-      const snippet = detail.replace(/\s+/g, ' ').trim().slice(0, 260);
-      console.error(
-        `Failed to link Drive photo to field_activities/${params.activityId} (HTTP ${res.status}):`,
-        snippet
-      );
-      return {
-        ok: false,
-        error: `Firestore link failed (HTTP ${res.status})${
+      },
+    ],
+  });
+
+  let lastError = 'Unknown Firestore link error';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(commitUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: payloadJson,
+      });
+      if (res.ok) {
+        const commitData = (await res.json().catch(() => ({}))) as {
+          writeResults?: Array<unknown>;
+        };
+        if (
+          Array.isArray(commitData.writeResults) &&
+          commitData.writeResults.length > 0
+        ) {
+          return { ok: true };
+        }
+        lastError =
+          'Firestore commit returned 200 without confirming writeResults.';
+      } else {
+        const detail = await res.text().catch(() => '');
+        const snippet = detail.replace(/\s+/g, ' ').trim().slice(0, 260);
+        lastError = `Firestore link failed (HTTP ${res.status})${
           snippet ? `: ${snippet}` : ''
-        }`,
-      };
+        }`;
+        console.error(
+          `Failed to link Drive photo to field_activities/${params.activityId} (attempt ${attempt}, HTTP ${res.status}):`,
+          snippet
+        );
+        // Only retry transient 429 / 5xx responses
+        if (res.status < 500 && res.status !== 429) {
+          return { ok: false, error: lastError };
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastError = `Firestore link network error: ${msg}`;
+      console.error(
+        `Network error linking Drive photo to field_activities/${params.activityId} (attempt ${attempt}):`,
+        msg
+      );
     }
-    return { ok: true };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error(
-      `Network error linking Drive photo to field_activities/${params.activityId}:`,
-      msg
-    );
-    return { ok: false, error: `Firestore link network error: ${msg}` };
+    if (attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
   }
+  return { ok: false, error: lastError };
 }
 
 async function verifyFirebaseAdmin(

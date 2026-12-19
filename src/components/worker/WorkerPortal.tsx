@@ -16,7 +16,6 @@ import {
   ClipboardList,
   CloudOff,
   CloudUpload,
-  ExternalLink,
   FileText,
   FolderOpen,
   LogOut,
@@ -1665,17 +1664,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-3 shrink-0">
-                            {act.driveWebViewLink ? (
-                              <a
-                                href={act.driveWebViewLink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#CBDAC7] bg-white text-[11px] font-semibold text-[#145318] hover:bg-[#EFF7EF]"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                Drive
-                              </a>
+                            {act.driveWebViewLink ||
+                            (act.photoStorage === 'google_drive' &&
+                              Boolean(act.driveFileId)) ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#BBD9BC] bg-[#EFF7EF] text-[11px] font-semibold text-[#145318]">
+                                <CheckCircle2 className="w-3 h-3 text-[#166B1A]" />
+                                Photo Linked
+                              </span>
                             ) : act.photoStorage === 'pending_drive' ? (
                               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-[11px] font-semibold text-[#784905]">
                                 Photo Pending

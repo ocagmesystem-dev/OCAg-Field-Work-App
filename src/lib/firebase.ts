@@ -32,7 +32,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import firebaseConfig from 'virtual:firebase-config';
 import {
   CITY_AGRICULTURIST_OFFICE,
   UNASSIGNED_OFFICE,
@@ -1573,7 +1573,16 @@ export async function uploadFieldActivityWithPhoto(
       : {}),
   };
 
-  // If the server already committed the Drive link to Firestore atomically after upload,
+  if (
+    !driveResult.driveFileId ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFileId)
+  ) {
+    throw new Error(
+      'Google Drive upload did not return a valid file ID to link in Firebase.'
+    );
+  }
+
+  // If the server already committed and verified the Drive link on Firestore atomically,
   // skip the redundant client updateDoc round-trip!
   if (driveResult.firestoreLinked === true) {
     return { recordSaved: true, photoUploaded: true, driveFields };
@@ -1590,6 +1599,24 @@ export async function uploadFieldActivityWithPhoto(
       25000,
       'Linking Google Drive photo to field activity'
     );
+    const verifiedSnap = await withTimeout(
+      getDocFromServer(activityRef),
+      10000,
+      'Confirming photo link in Firestore'
+    );
+    const verifiedData = verifiedSnap.exists()
+      ? (verifiedSnap.data() as FieldActivity)
+      : null;
+    if (
+      !verifiedData ||
+      verifiedData.photoStorage !== 'google_drive' ||
+      !verifiedData.driveFileId ||
+      !verifiedData.driveWebViewLink
+    ) {
+      throw new Error(
+        'Firestore did not confirm the Google Drive photo link on this record.'
+      );
+    }
   } catch (error) {
     const serverNote = driveResult.firestoreLinkError
       ? ` (Server link: ${driveResult.firestoreLinkError})`

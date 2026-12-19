@@ -2,12 +2,72 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv, type Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+const VIRTUAL_FIREBASE_CONFIG_ID = 'virtual:firebase-config';
+const RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID = `\0${VIRTUAL_FIREBASE_CONFIG_ID}`;
+
+function createFirebaseConfigPlugin(mode: string): Plugin {
+  return {
+    name: 'virtual-firebase-config',
+    resolveId(id) {
+      if (id === VIRTUAL_FIREBASE_CONFIG_ID) {
+        return RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID;
+      }
+      return undefined;
+    },
+    load(id) {
+      if (id !== RESOLVED_VIRTUAL_FIREBASE_CONFIG_ID) {
+        return undefined;
+      }
+      const env = { ...loadEnv(mode, import.meta.dirname, 'VITE_'), ...process.env };
+      const configPath = path.resolve(
+        import.meta.dirname,
+        'firebase-applet-config.json'
+      );
+      let fileConfig: Record<string, string | undefined> = {};
+      if (fs.existsSync(configPath)) {
+        fileConfig = JSON.parse(
+          fs.readFileSync(configPath, 'utf8')
+        ) as Record<string, string | undefined>;
+      }
+      const pick = (key: string, envKey: string, fallback = '') => {
+        const fromFile =
+          typeof fileConfig[key] === 'string' ? fileConfig[key]!.trim() : '';
+        if (fromFile) return fromFile;
+        const fromEnv =
+          typeof env[envKey] === 'string' ? env[envKey]!.trim() : '';
+        return fromEnv || fallback;
+      };
+      const resolved = {
+        projectId: pick('projectId', 'VITE_FIREBASE_PROJECT_ID'),
+        appId: pick('appId', 'VITE_FIREBASE_APP_ID'),
+        apiKey: pick('apiKey', 'VITE_FIREBASE_API_KEY'),
+        authDomain: pick('authDomain', 'VITE_FIREBASE_AUTH_DOMAIN'),
+        firestoreDatabaseId: pick(
+          'firestoreDatabaseId',
+          'VITE_FIREBASE_DATABASE_ID',
+          '(default)'
+        ),
+        storageBucket: pick('storageBucket', 'VITE_FIREBASE_STORAGE_BUCKET'),
+        messagingSenderId: pick(
+          'messagingSenderId',
+          'VITE_FIREBASE_MESSAGING_SENDER_ID'
+        ),
+        measurementId: pick('measurementId', 'VITE_FIREBASE_MEASUREMENT_ID'),
+        oAuthClientId: pick('oAuthClientId', 'VITE_FIREBASE_OAUTH_CLIENT_ID'),
+        recaptchaSiteKey: pick('recaptchaSiteKey', 'VITE_FIREBASE_RECAPTCHA_SITE_KEY'),
+      };
+      return `export default ${JSON.stringify(resolved)};`;
+    },
+  };
+}
+
+export default defineConfig(({ mode }) => {
   return {
     plugins: [
+      createFirebaseConfigPlugin(mode),
       react(),
       tailwindcss(),
       VitePWA({
