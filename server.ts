@@ -4,6 +4,21 @@ import type { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const SERVER_DIR = (() => {
+  if (typeof import.meta !== 'undefined' && import.meta.dirname) {
+    return import.meta.dirname;
+  }
+  if (typeof import.meta !== 'undefined' && import.meta.url) {
+    try {
+      return path.dirname(fileURLToPath(import.meta.url));
+    } catch {
+      // Fall back to process.cwd()
+    }
+  }
+  return process.cwd();
+})();
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -50,7 +65,7 @@ const DEFAULT_DRIVE_FOLDER_NAME = 'OCA Fieldwork Photos';
 
 function loadFirebaseServerConfig(): FirebaseAppletConfig {
   const configPath = path.resolve(
-    import.meta.dirname,
+    SERVER_DIR,
     'firebase-applet-config.json'
   );
   let fileConfig: Partial<FirebaseAppletConfig> = {};
@@ -115,7 +130,7 @@ function getConfiguredMainDriveWebhook(): {
 }
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 120;
+const RATE_LIMIT_MAX_REQUESTS = 400;
 const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
 
 function apiRateLimiter(req: Request, res: Response, next: NextFunction): void {
@@ -539,12 +554,14 @@ function getFirestoreDocumentUrl(collectionPath: string, docId: string): string 
 
 async function linkDrivePhotoToFirestoreActivity(params: {
   idToken: string;
+  uid?: string;
   activityId: string;
   driveFolderId: string;
   driveFileId: string;
   driveFilePath: string;
   driveWebViewLink: string;
   driveImageUrl: string;
+  existingFields?: Record<string, unknown>;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
@@ -643,12 +660,26 @@ async function linkDrivePhotoToFirestoreActivity(params: {
       } else {
         const detail = await res.text().catch(() => '');
         const snippet = detail.replace(/\s+/g, ' ').trim().slice(0, 260);
+        let diag = '';
+        if (res.status === 403 && params.existingFields) {
+          const ef = params.existingFields as Record<
+            string,
+            { stringValue?: string; nullValue?: unknown }
+          >;
+          const photoStorage = ef.photoStorage?.stringValue ?? '(missing)';
+          const hasDriveFileId = 'driveFileId' in ef;
+          const workerId = ef.workerId?.stringValue || '';
+          const workerMatch = params.uid ? workerId === params.uid : 'unknown';
+          const folderOk =
+            !params.driveFolderId || isValidDriveId(params.driveFolderId);
+          diag = ` [diag: db=${databaseId}, photoStorage=${photoStorage}, hasDriveFileId=${hasDriveFileId}, workerMatch=${workerMatch}, folderOk=${folderOk}, fileIdOk=${isValidDriveId(params.driveFileId)}, pathLen=${safePath.length}, keys=${Object.keys(ef).length}]`;
+        }
         lastError = `Firestore link failed (HTTP ${res.status})${
           snippet ? `: ${snippet}` : ''
-        }`;
+        }${diag}`;
         console.error(
           `Failed to link Drive photo to field_activities/${params.activityId} (attempt ${attempt}, HTTP ${res.status}):`,
-          snippet
+          `${snippet}${diag}`
         );
         // Only retry transient 429 / 5xx responses
         if (res.status < 500 && res.status !== 429) {
@@ -1860,12 +1891,14 @@ export async function createApp(): Promise<{
 
         const linkResult = await linkDrivePhotoToFirestoreActivity({
           idToken: userVerification.user.idToken,
+          uid: userVerification.user.uid,
           activityId: body.activityId,
           driveFolderId: resolvedFolderId,
           driveFileId,
           driveFilePath,
           driveWebViewLink,
           driveImageUrl,
+          existingFields: savedFields as Record<string, unknown>,
         });
 
         res.json({
@@ -2022,12 +2055,14 @@ export async function createApp(): Promise<{
 
       const linkResult = await linkDrivePhotoToFirestoreActivity({
         idToken: userVerification.user.idToken,
+        uid: userVerification.user.uid,
         activityId: body.activityId,
         driveFolderId: uploadParentFolderId,
         driveFileId,
         driveFilePath,
         driveWebViewLink,
         driveImageUrl,
+        existingFields: savedFields as Record<string, unknown>,
       });
 
       res.json({
@@ -2268,12 +2303,14 @@ export async function createApp(): Promise<{
 
       const linkResult = await linkDrivePhotoToFirestoreActivity({
         idToken: userVerification.user.idToken,
+        uid: userVerification.user.uid,
         activityId,
         driveFolderId: foundFolderId,
         driveFileId: foundFileId,
         driveFilePath,
         driveWebViewLink,
         driveImageUrl,
+        existingFields: savedFields as Record<string, unknown>,
       });
 
       if (!linkResult.ok) {
@@ -2536,7 +2573,7 @@ export async function createApp(): Promise<{
         });
         return;
       }
-      const rulesPath = path.resolve(import.meta.dirname, 'firestore.rules');
+      const rulesPath = path.resolve(SERVER_DIR, 'firestore.rules');
       if (!fs.existsSync(rulesPath)) {
         res.status(404).json({ error: 'firestore.rules file not found.' });
         return;
@@ -2574,7 +2611,7 @@ export async function createApp(): Promise<{
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(import.meta.dirname, 'dist');
+    const distDir = path.resolve(SERVER_DIR, 'dist');
     const knownSpaRoutes = new Set(['/', '/admin', '/privacy', '/terms']);
     app.use(express.static(distDir));
     app.get('*', (req, res) => {

@@ -5,6 +5,17 @@
       "includeFiles": "firestore.rules"
     }
   },
+  "headers": [
+    {
+      "source": "/(sw\\.js|manifest\\.webmanifest|index\\.html)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache, no-store, must-revalidate"
+        }
+      ]
+    }
+  ],
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
     { "source": "/((?!api/|assets/|.*\\..*).*)", "destination": "/index.html" }

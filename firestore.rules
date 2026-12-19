@@ -570,7 +570,7 @@ service cloud.firestore {
           (
             isMainAdmin() &&
             (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
-            !('driveFileId' in existing()) &&
+            (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '') &&
             incoming().photoStorage == 'google_drive' &&
             activityHasDriveLink(incoming()) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -591,9 +591,9 @@ service cloud.firestore {
           (
             (isOfficeAdmin() || isApprovedWorker()) &&
             incoming().workerId == existing().workerId &&
-            existing().workerId == request.auth.uid &&
+            (existing().workerId == request.auth.uid || isMyLegacyWorkerId(existing().workerId)) &&
             (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
-            !('driveFileId' in existing()) &&
+            (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '') &&
             incoming().photoStorage == 'google_drive' &&
             activityHasDriveLink(incoming()) &&
             incoming().verificationStatus == existing().verificationStatus &&

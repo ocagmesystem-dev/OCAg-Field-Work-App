@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
-import App from './App.tsx';
+import firebaseConfig from 'virtual:firebase-config';
 import './index.css';
 
 let lastNonQuotaMapsErrorAt = 0;
@@ -70,4 +70,80 @@ if (import.meta.env.DEV) {
   registerSW({ immediate: true });
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+const requiredFirebaseVars: Array<[keyof typeof firebaseConfig, string]> = [
+  ['projectId', 'VITE_FIREBASE_PROJECT_ID'],
+  ['appId', 'VITE_FIREBASE_APP_ID'],
+  ['apiKey', 'VITE_FIREBASE_API_KEY'],
+  ['authDomain', 'VITE_FIREBASE_AUTH_DOMAIN'],
+];
+
+const missingFirebaseVars = requiredFirebaseVars
+  .filter(([key]) => !String(firebaseConfig[key] || '').trim())
+  .map(([, envName]) => envName);
+
+const root = createRoot(document.getElementById('root')!);
+
+if (missingFirebaseVars.length > 0) {
+  root.render(
+    <div className="min-h-screen bg-[#F5F7F4] text-[#1A2419] flex items-center justify-center p-6">
+      <div className="max-w-lg w-full bg-white border border-[#D9E2D6] rounded-2xl p-6 shadow-sm space-y-4">
+        <div className="flex items-center gap-3">
+          <img
+            src="/logo.png"
+            alt="OCA Logo"
+            className="w-11 h-11 rounded-full object-contain shrink-0"
+          />
+          <div>
+            <h1 className="text-lg font-bold leading-tight">
+              App Configuration Required
+            </h1>
+            <p className="text-xs text-[#546353]">
+              Office of the City Agriculturist Fieldwork APP
+            </p>
+          </div>
+        </div>
+        <p className="text-sm text-[#324031]">
+          This deployment is missing required Firebase environment variables, so
+          the app cannot connect to sign-in or Firestore yet. Add the following
+          variables in your hosting settings (Vercel → Settings → Environment
+          Variables → Production) and click <strong>Redeploy</strong>:
+        </p>
+        <ul className="bg-[#F5F7F4] border border-[#D9E2D6] rounded-xl p-3 text-xs font-mono space-y-1 text-[#1B431E]">
+          {missingFirebaseVars.map((name) => (
+            <li key={name}>{name}</li>
+          ))}
+        </ul>
+        <p className="text-xs text-[#546353]">
+          Also verify <code>VITE_FIREBASE_DATABASE_ID</code> is set to{' '}
+          <code>(default)</code> and your hosting URL is allowlisted in both
+          Firebase Authentication and Google Cloud API key restrictions.
+        </p>
+      </div>
+    </div>
+  );
+} else {
+  import('./App.tsx')
+    .then(({ default: App }) => {
+      root.render(<App />);
+    })
+    .catch((err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      root.render(
+        <div className="min-h-screen bg-[#F5F7F4] text-[#1A2419] flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-white border border-red-200 rounded-2xl p-6 shadow-sm space-y-3">
+            <h1 className="text-lg font-bold text-red-800">
+              Unable to Start Application
+            </h1>
+            <p className="text-sm text-[#324031]">{detail}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-lg bg-[#166B1A] text-white text-sm font-medium hover:bg-[#125515]"
+            >
+              Reload App
+            </button>
+          </div>
+        </div>
+      );
+    });
+}

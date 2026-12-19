@@ -59,6 +59,19 @@ function createFirebaseConfigPlugin(mode: string): Plugin {
         oAuthClientId: pick('oAuthClientId', 'VITE_FIREBASE_OAUTH_CLIENT_ID'),
         recaptchaSiteKey: pick('recaptchaSiteKey', 'VITE_FIREBASE_RECAPTCHA_SITE_KEY'),
       };
+      const missing = [
+        ['projectId', 'VITE_FIREBASE_PROJECT_ID'],
+        ['appId', 'VITE_FIREBASE_APP_ID'],
+        ['apiKey', 'VITE_FIREBASE_API_KEY'],
+        ['authDomain', 'VITE_FIREBASE_AUTH_DOMAIN'],
+      ]
+        .filter(([key]) => !resolved[key as keyof typeof resolved])
+        .map(([, envName]) => envName);
+      if (missing.length > 0) {
+        console.warn(
+          `[virtual:firebase-config] Missing required Firebase env vars: ${missing.join(', ')}. Set them in Vercel Environment Variables and redeploy.`
+        );
+      }
       return `export default ${JSON.stringify(resolved)};`;
     },
   };
@@ -72,15 +85,7 @@ export default defineConfig(({ mode }) => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: [
-          'favicon.ico',
-          'logo.png',
-          'hero-bg.jpg',
-          'apple-touch-icon.png',
-          'pwa-192x192.png',
-          'pwa-512x512.png',
-          'pwa-maskable-512x512.png',
-        ],
+        includeAssets: [],
         manifest: {
           id: '/',
           name: 'Office of the City Agriculturist Fieldwork APP',

@@ -17,7 +17,6 @@ import {
   CloudOff,
   CloudUpload,
   FileText,
-  FolderOpen,
   LogOut,
   MapPin,
   Plus,
@@ -60,7 +59,6 @@ import {
   fetchBackendDriveStatus,
   fetchDriveAccountEmail,
   getDriveAccessToken,
-  GOOGLE_DRIVE_FOLDER_NAME,
   MainDriveNotConfiguredError,
 } from '../../lib/googleDrive';
 import {
@@ -179,7 +177,6 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   const mainDriveConfigRef = useRef<DriveStorageConfig | null>(mainDriveConfig);
   mainDriveConfigRef.current = mainDriveConfig;
   const [mainDriveConfigLoaded, setMainDriveConfigLoaded] = useState(false);
-  const [driveError, setDriveError] = useState('');
   const centralDriveReady = Boolean(
     mainDriveConfig?.folderId && backendDriveStatus.ready
   );
@@ -231,9 +228,6 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     }
     backendDriveStatusRef.current = status;
     setBackendDriveStatus(status);
-    if (status.ready) {
-      setDriveError('');
-    }
     return status;
   }, [isOfflineSession, isEffectivelyOnline, isAdminUser]);
 
@@ -568,13 +562,11 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
           } catch (err) {
             if (err instanceof DriveAuthRequiredError) {
               driveAuthBlocked = true;
-              setDriveError(err.message);
               await updateQueuedActivityError(item.id, err.message);
               break;
             }
             if (err instanceof MainDriveNotConfiguredError) {
               lastUploadError = err.message;
-              setDriveError(err.message);
               await updateQueuedActivityError(item.id, err.message);
               break;
             }
@@ -778,12 +770,6 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       } catch (err) {
         immediateErrorMessage =
           err instanceof Error ? err.message : 'Failed to save field activity.';
-        if (
-          err instanceof DriveAuthRequiredError ||
-          err instanceof MainDriveNotConfiguredError
-        ) {
-          setDriveError(err.message);
-        }
       }
     }
 
@@ -1208,94 +1194,6 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                   Log Field Work
                 </button>
               </div>
-            </section>
-
-            {/* Main Account Google Drive Photo Storage Status Card */}
-            <section
-              className={`rounded-2xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                centralDriveReady
-                  ? 'bg-[#EFF7EF] border-[#BBD9BC]'
-                  : 'bg-[#FEF9E7] border-[#E9CA79]'
-              }`}
-            >
-              <div className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2 text-xs font-bold text-[#0F1F14]">
-                  {centralDriveReady ? (
-                    <CheckCircle2 className="w-4 h-4 text-[#166B1A] shrink-0" />
-                  ) : (
-                    <FolderOpen className="w-4 h-4 text-[#925808] shrink-0" />
-                  )}
-                  <span>
-                    {centralDriveReady
-                      ? 'Central Main-Account Photo Storage Ready'
-                      : 'Central Main-Account Photo Storage Pending Activation'}
-                  </span>
-                </div>
-                {!centralDriveReady && mainDriveConfigLoaded && (
-                  <p className="text-[11px] font-mono text-[#925808] break-words">
-                    Diagnostic:{' '}
-                    {!mainDriveConfig?.folderId
-                      ? 'no Drive folder saved in Firestore (app_settings/drive_storage).'
-                      : backendDriveStatus.error
-                        ? `backend status check failed: ${backendDriveStatus.error}`
-                        : 'backend reports Drive not connected (webhook not configured).'}
-                  </p>
-                )}
-                <p className="text-xs text-slate-700 leading-relaxed">
-                  {centralDriveReady ? (
-                    <>
-                      All geotagged field photos upload automatically through the
-                      backend directly into the Main Account&apos;s Google Drive (
-                      <span className="font-semibold">
-                        {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
-                      </span>{' '}
-                      / {mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME}
-                      ). You do not need to connect your own Google Drive; Firebase
-                      stores only the photo link.
-                    </>
-                  ) : (
-                    <>
-                      All geotagged photos are stored exclusively in the Main
-                      Account&apos;s Google Drive (
-                      <span className="font-semibold">
-                        {mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL}
-                      </span>
-                      ).{' '}
-                      {isAdminUser ? (
-                        <>
-                          Open <strong>Admin Portal → Drive Storage</strong> and
-                          connect as {BOOTSTRAP_ADMIN_EMAIL} to activate backend
-                          uploads for all field workers.
-                        </>
-                      ) : (
-                        <>
-                          Waiting for the Main Administrator ({BOOTSTRAP_ADMIN_EMAIL})
-                          to activate central Drive storage. You can still log
-                          fieldwork offline—your photos will auto-upload once ready.
-                        </>
-                      )}
-                    </>
-                  )}
-                </p>
-                {driveError && (
-                  <p className="text-xs text-red-700 font-medium pt-0.5">
-                    {driveError}
-                  </p>
-                )}
-              </div>
-
-              {isAdminUser && !centralDriveReady && (
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={onOpenAdminPortal}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] whitespace-nowrap"
-                  >
-                    <Shield className="w-3.5 h-3.5 text-[#F0B418]" />
-                    Open Admin Drive Storage
-                  </button>
-                </div>
-              )}
             </section>
 
             {/* Quick Summary Metrics — Logo Color Palette Cards */}
