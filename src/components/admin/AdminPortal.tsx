@@ -64,6 +64,7 @@ import {
   subscribeMainDriveStorageConfig,
   switchGoogleAccount,
 } from '../../lib/firebase';
+import { autoSyncPendingDriveLinks } from '../../lib/googleDrive';
 import {
   AdminRole,
   AdminUser,
@@ -165,6 +166,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [confirmDeleteActivityId, setConfirmDeleteActivityId] = useState<string | null>(null);
   const [deletingActivityId, setDeletingActivityId] = useState<string | null>(null);
   const [reportsError, setReportsError] = useState('');
+  const [syncingPendingLinks, setSyncingPendingLinks] = useState(false);
+  const [syncLinksNotice, setSyncLinksNotice] = useState('');
   const [listenerError, setListenerError] = useState('');
 
   // Photo inspector & map focus
@@ -913,6 +916,65 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     return '';
   };
 
+  const pendingDriveActivities = useMemo(
+    () =>
+      filteredActivities.filter(
+        (a) => a.photoStorage === 'pending_drive' && !a.driveWebViewLink
+      ),
+    [filteredActivities]
+  );
+
+  const handleAutoSyncPendingLinks = async () => {
+    if (syncingPendingLinks || pendingDriveActivities.length === 0) return;
+    setSyncingPendingLinks(true);
+    setReportsError('');
+    setSyncLinksNotice('');
+    try {
+      const ids = pendingDriveActivities.map((a) => a.id).slice(0, 25);
+      const result = await autoSyncPendingDriveLinks(ids);
+      if (result.synced.length > 0) {
+        const syncedMap = new Map(
+          result.synced.map((item) => [item.activityId, item.driveFields])
+        );
+        setActivities((prev) =>
+          prev.map((a) => {
+            const fields = syncedMap.get(a.id);
+            return fields ? { ...a, ...fields } : a;
+          })
+        );
+      }
+      if (result.failed.length > 0) {
+        setReportsError(
+          `Linked ${result.synced.length} photo(s); ${result.failed.length} failed to write to Firestore: ${result.failed[0].error}`
+        );
+      } else if (result.synced.length > 0) {
+        const remainingNote =
+          result.pending.length > 0
+            ? ` ${result.pending.length} still not found in Drive.`
+            : '';
+        setSyncLinksNotice(
+          `Successfully retrieved and linked ${result.synced.length} Google Drive photo${
+            result.synced.length === 1 ? '' : 's'
+          } into Firestore.${remainingNote}`
+        );
+      } else {
+        setSyncLinksNotice(
+          `Checked ${result.checked} pending record${
+            result.checked === 1 ? '' : 's'
+          } — none were found automatically via the Drive relay yet. Confirm your Apps Script handles action="find", or open the activity to paste its Drive link.`
+        );
+      }
+    } catch (err) {
+      setReportsError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to auto-sync pending Google Drive photo links.'
+      );
+    } finally {
+      setSyncingPendingLinks(false);
+    }
+  };
+
   const handleExportActivitiesCsv = () => {
     const headers = [
       'activity_id',
@@ -1550,7 +1612,25 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       verify coordinates.
                     </p>
                   </div>
-                  <div className="no-print flex items-center gap-2 shrink-0">
+                  <div className="no-print flex flex-wrap items-center gap-2 shrink-0">
+                    {pendingDriveActivities.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleAutoSyncPendingLinks()}
+                        disabled={syncingPendingLinks}
+                        title="Search Google Drive for pending field photos and write their links into Firestore"
+                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            syncingPendingLinks ? 'animate-spin' : ''
+                          }`}
+                        />
+                        {syncingPendingLinks
+                          ? 'Syncing Drive Links...'
+                          : `Auto-Sync Drive Links (${pendingDriveActivities.length})`}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleExportActivitiesCsv}
@@ -1571,6 +1651,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {syncLinksNotice && (
+                  <div className="no-print mx-5 mt-4 rounded-xl border border-[#BBD9BC] bg-[#EFF7EF] px-3.5 py-2.5 text-xs text-[#145318] flex items-center justify-between gap-2">
+                    <span>{syncLinksNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSyncLinksNotice('')}
+                      className="font-semibold hover:underline shrink-0"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
 
                 {reportsError && (
                   <div className="no-print mx-5 mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 flex items-center justify-between gap-2">

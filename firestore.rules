@@ -591,7 +591,11 @@ service cloud.firestore {
           (
             (isOfficeAdmin() || isApprovedWorker()) &&
             incoming().workerId == existing().workerId &&
-            (existing().workerId == request.auth.uid || isMyLegacyWorkerId(existing().workerId)) &&
+            (
+              existing().workerId == request.auth.uid ||
+              isMyLegacyWorkerId(existing().workerId) ||
+              (isOfficeAdmin() && existing().department == myAdminOffice() && incoming().department == existing().department)
+            ) &&
             (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
             (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '') &&
             incoming().photoStorage == 'google_drive' &&

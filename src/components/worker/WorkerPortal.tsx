@@ -54,6 +54,7 @@ import {
   uploadFieldActivityWithPhoto,
 } from '../../lib/firebase';
 import {
+  autoSyncPendingDriveLinks,
   BackendDriveStatus,
   DriveAuthRequiredError,
   fetchBackendDriveStatus,
@@ -192,6 +193,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     () => (uid ? loadCachedWorkerActivities(uid).length === 0 : true)
   );
   const [refreshingCloud, setRefreshingCloud] = useState(false);
+  const [autoSyncingLinks, setAutoSyncingLinks] = useState(false);
+  const autoSyncInFlightRef = useRef(false);
+  const attemptedAutoSyncRef = useRef<Map<string, number>>(new Map());
   const [activitySearch, setActivitySearch] = useState('');
 
   // Inspector & Calendar state
@@ -296,6 +300,111 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     [uid]
   );
 
+  const unlinkedPendingActivities = useMemo(() => {
+    const queuedIds = new Set(queuedItems.map((q) => q.id));
+    return cloudActivities.filter(
+      (a) =>
+        a.photoStorage === 'pending_drive' &&
+        !a.driveWebViewLink &&
+        !queuedIds.has(a.id)
+    );
+  }, [cloudActivities, queuedItems]);
+
+  const unlinkedPendingDriveCount = unlinkedPendingActivities.length;
+
+  const runAutoSyncPendingLinks = useCallback(
+    async (candidates: FieldActivity[], force = false) => {
+      if (
+        !uid ||
+        isOfflineSession ||
+        !auth.currentUser ||
+        !isEffectivelyOnline ||
+        autoSyncInFlightRef.current
+      ) {
+        return;
+      }
+      const nowMs = Date.now();
+      const cooldownMs = 5 * 60 * 1000;
+      const queuedIds = new Set(queuedItems.map((q) => q.id));
+      const ids = candidates
+        .filter(
+          (a) =>
+            a.photoStorage === 'pending_drive' &&
+            !a.driveWebViewLink &&
+            !queuedIds.has(a.id) &&
+            (force ||
+              nowMs - (attemptedAutoSyncRef.current.get(a.id) || 0) >= cooldownMs)
+        )
+        .map((a) => a.id)
+        .slice(0, 25);
+
+      if (ids.length === 0) return;
+
+      for (const id of ids) {
+        attemptedAutoSyncRef.current.set(id, nowMs);
+      }
+
+      autoSyncInFlightRef.current = true;
+      setAutoSyncingLinks(true);
+      try {
+        const result = await autoSyncPendingDriveLinks(ids);
+        for (const item of result.synced) {
+          applySyncedDriveFields(item.activityId, item.driveFields);
+        }
+        if (result.synced.length > 0 && result.failed.length === 0) {
+          setSyncMessage(
+            `Automatically linked ${result.synced.length} Google Drive photo${
+              result.synced.length === 1 ? '' : 's'
+            } to Firebase.`
+          );
+        } else if (result.failed.length > 0) {
+          const firstErr = result.failed[0].error;
+          setSyncMessage(
+            `Linked ${result.synced.length} photo${
+              result.synced.length === 1 ? '' : 's'
+            }; ${result.failed.length} failed to save link to Firebase: ${firstErr}`
+          );
+        } else if (force && result.pending.length > 0) {
+          setSyncMessage(
+            `${result.pending.length} pending photo${
+              result.pending.length === 1 ? ' was' : 's were'
+            } not yet returned by Google Drive search. Ensure your Apps Script supports action="find", or paste the Drive link manually on the activity card.`
+          );
+        }
+      } catch (err) {
+        if (force) {
+          setSyncMessage(
+            err instanceof Error
+              ? err.message
+              : 'Unable to auto-sync pending Google Drive photo links.'
+          );
+        }
+      } finally {
+        autoSyncInFlightRef.current = false;
+        setAutoSyncingLinks(false);
+      }
+    },
+    [uid, isOfflineSession, isEffectivelyOnline, queuedItems, applySyncedDriveFields]
+  );
+
+  // Automatically check Google Drive and write missing links to Firestore when online
+  useEffect(() => {
+    if (
+      !isEffectivelyOnline ||
+      isOfflineSession ||
+      !auth.currentUser ||
+      unlinkedPendingActivities.length === 0
+    ) {
+      return;
+    }
+    void runAutoSyncPendingLinks(unlinkedPendingActivities, false);
+  }, [
+    isEffectivelyOnline,
+    isOfflineSession,
+    unlinkedPendingActivities,
+    runAutoSyncPendingLinks,
+  ]);
+
   const handleRefreshCloudActivities = useCallback(async () => {
     if (!uid || isOfflineSession || !auth.currentUser || refreshingCloud) return;
     setRefreshingCloud(true);
@@ -303,6 +412,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
       await setFirestoreNetworkEnabled(true);
       const fresh = await refreshWorkerActivitiesFromServer(auth.currentUser.uid);
       setCloudActivities(fresh);
+      await runAutoSyncPendingLinks(fresh, true);
     } catch (err) {
       setSyncMessage(
         err instanceof Error
@@ -312,17 +422,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     } finally {
       setRefreshingCloud(false);
     }
-  }, [uid, isOfflineSession, refreshingCloud]);
-
-  const unlinkedPendingDriveCount = useMemo(() => {
-    const queuedIds = new Set(queuedItems.map((q) => q.id));
-    return cloudActivities.filter(
-      (a) =>
-        a.photoStorage === 'pending_drive' &&
-        !a.driveWebViewLink &&
-        !queuedIds.has(a.id)
-    ).length;
-  }, [cloudActivities, queuedItems]);
+  }, [uid, isOfflineSession, refreshingCloud, runAutoSyncPendingLinks]);
 
   // Only clear a queued activity once its Firestore record BOTH exists AND has the Google Drive photo linked.
   // Never delete a queued photo if the record is still `pending_drive`!
@@ -1371,28 +1471,44 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         <div className="flex items-start gap-2.5">
                           <CloudOff className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
                           <span>
-                            {unlinkedPendingDriveCount} saved{' '}
-                            {unlinkedPendingDriveCount === 1
-                              ? 'activity is'
-                              : 'activities are'}{' '}
-                            still marked <strong>Photo Pending</strong> in Firestore
-                            with no local queued copy. Tap the activity below to{' '}
-                            <strong>Auto-Find in Google Drive</strong> or paste its
-                            Drive link.
+                            {autoSyncingLinks ? (
+                              <>
+                                Auto-checking Google Drive for{' '}
+                                <strong>{unlinkedPendingDriveCount}</strong> pending{' '}
+                                {unlinkedPendingDriveCount === 1 ? 'photo' : 'photos'} and
+                                linking to Firebase...
+                              </>
+                            ) : (
+                              <>
+                                {unlinkedPendingDriveCount} saved{' '}
+                                {unlinkedPendingDriveCount === 1
+                                  ? 'activity is'
+                                  : 'activities are'}{' '}
+                                still marked <strong>Photo Pending</strong> in Firestore
+                                with no local queued copy. Tap{' '}
+                                <strong>Refresh & Sync Links</strong> to retry automatic
+                                Google Drive link retrieval, or tap the activity below to
+                                paste its Drive link.
+                              </>
+                            )}
                           </span>
                         </div>
                         <button
                           type="button"
-                          disabled={!isEffectivelyOnline || refreshingCloud}
+                          disabled={
+                            !isEffectivelyOnline || refreshingCloud || autoSyncingLinks
+                          }
                           onClick={() => void handleRefreshCloudActivities()}
                           className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[#E9CA79] bg-white text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
                         >
                           <RefreshCw
                             className={`w-3.5 h-3.5 ${
-                              refreshingCloud ? 'animate-spin' : ''
+                              refreshingCloud || autoSyncingLinks ? 'animate-spin' : ''
                             }`}
                           />
-                          {refreshingCloud ? 'Refreshing...' : 'Refresh from Cloud'}
+                          {refreshingCloud || autoSyncingLinks
+                            ? 'Syncing Links...'
+                            : 'Refresh & Sync Links'}
                         </button>
                       </div>
                     ) : (

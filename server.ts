@@ -664,15 +664,47 @@ async function linkDrivePhotoToFirestoreActivity(params: {
         if (res.status === 403 && params.existingFields) {
           const ef = params.existingFields as Record<
             string,
-            { stringValue?: string; nullValue?: unknown }
+            {
+              stringValue?: string;
+              integerValue?: string;
+              doubleValue?: number;
+              booleanValue?: boolean;
+              nullValue?: unknown;
+            }
           >;
+          const requiredKeys = [
+            'id', 'workerId', 'workerName', 'employeeId', 'barangay',
+            'activityType', 'description', 'activityDate', 'timeLogged',
+            'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
+            'photoId', 'hasPhoto', 'photoStorage', 'verificationStatus',
+            'adminNotes', 'createdAt', 'updatedAt',
+          ];
+          const allowedKeys = new Set([
+            ...requiredKeys,
+            'department',
+            'driveFolderId',
+            'driveFileId',
+            'driveFilePath',
+            'driveWebViewLink',
+            'driveImageUrl',
+          ]);
+          const existingKeys = Object.keys(ef);
+          const missingKeys = requiredKeys.filter((k) => !(k in ef));
+          const extraKeys = existingKeys.filter((k) => !allowedKeys.has(k));
           const photoStorage = ef.photoStorage?.stringValue ?? '(missing)';
-          const hasDriveFileId = 'driveFileId' in ef;
+          const driveFileIdExisting =
+            'driveFileId' in ef
+              ? ef.driveFileId?.nullValue !== undefined
+                ? 'null'
+                : `"${String(ef.driveFileId?.stringValue ?? '').slice(0, 8)}"`
+              : 'absent';
           const workerId = ef.workerId?.stringValue || '';
           const workerMatch = params.uid ? workerId === params.uid : 'unknown';
           const folderOk =
             !params.driveFolderId || isValidDriveId(params.driveFolderId);
-          diag = ` [diag: db=${databaseId}, photoStorage=${photoStorage}, hasDriveFileId=${hasDriveFileId}, workerMatch=${workerMatch}, folderOk=${folderOk}, fileIdOk=${isValidDriveId(params.driveFileId)}, pathLen=${safePath.length}, keys=${Object.keys(ef).length}]`;
+          const dept = ef.department?.stringValue;
+          const deptOk = dept === undefined || (dept.length >= 2 && dept.length <= 80);
+          diag = ` [diag: db=${databaseId}, photoStorage=${photoStorage}, existingDriveFileId=${driveFileIdExisting}, workerMatch=${workerMatch}, folderOk=${folderOk}, fileIdOk=${isValidDriveId(params.driveFileId)}, deptOk=${deptOk}, pathLen=${safePath.length}, missing=${missingKeys.join('|') || 'none'}, extra=${extraKeys.join('|') || 'none'}]`;
         }
         lastError = `Firestore link failed (HTTP ${res.status})${
           snippet ? `: ${snippet}` : ''
@@ -762,13 +794,14 @@ async function verifyAuthorizedUploader(
   | {
       ok: true;
       isMainAdmin: boolean;
+      isOfficeAdmin?: boolean;
       workerName?: string;
       employeeId?: string;
     }
   | { ok: false; error: string }
 > {
   if (MAIN_ADMIN_EMAILS.has(user.email)) {
-    return { ok: true, isMainAdmin: true };
+    return { ok: true, isMainAdmin: true, isOfficeAdmin: false };
   }
 
   // Check if user is an admin
@@ -781,7 +814,11 @@ async function verifyAuthorizedUploader(
       fields?: { role?: { stringValue?: string } };
     };
     const roleVal = adminJson.fields?.role?.stringValue || 'main';
-    return { ok: true, isMainAdmin: roleVal !== 'office_admin' };
+    return {
+      ok: true,
+      isMainAdmin: roleVal !== 'office_admin',
+      isOfficeAdmin: roleVal === 'office_admin',
+    };
   }
 
   // Otherwise require an approved worker profile
@@ -824,6 +861,7 @@ async function verifyAuthorizedUploader(
   return {
     ok: true,
     isMainAdmin: false,
+    isOfficeAdmin: false,
     workerName: workerJson.fields?.fullName?.stringValue,
     employeeId: workerJson.fields?.employeeId?.stringValue,
   };
@@ -2081,6 +2119,275 @@ export async function createApp(): Promise<{
     }
   });
 
+  interface DriveRelinkResult {
+    status: 'synced' | 'pending' | 'failed';
+    activityId: string;
+    httpStatus: number;
+    error?: string;
+    driveFields?: {
+      hasPhoto: true;
+      photoStorage: 'google_drive';
+      driveFolderId: string;
+      driveFileId: string;
+      driveFilePath: string;
+      driveWebViewLink: string;
+      driveImageUrl: string;
+    };
+  }
+
+  async function findAndLinkDrivePhotoServer(params: {
+    activityId: string;
+    user: VerifiedUserContext;
+    uploader: {
+      isMainAdmin: boolean;
+      workerName?: string;
+      employeeId?: string;
+    };
+    allowOfficeAdminScope: boolean;
+    storedConfig: { folderId: string; folderName: string } | null;
+  }): Promise<DriveRelinkResult> {
+    const { activityId, user, uploader, allowOfficeAdminScope, storedConfig } = params;
+
+    const activityDocRes = await fetch(
+      getFirestoreDocumentUrl('field_activities', activityId),
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${user.idToken}` },
+      }
+    );
+    if (!activityDocRes.ok) {
+      return {
+        status: 'failed',
+        activityId,
+        httpStatus: activityDocRes.status === 404 ? 404 : 403,
+        error:
+          activityDocRes.status === 404
+            ? 'Field activity record was not found in Firestore.'
+            : 'You do not have permission to access this Field Activity record.',
+      };
+    }
+
+    const activityDocJson = (await activityDocRes.json()) as {
+      fields?: {
+        workerId?: { stringValue?: string };
+        workerName?: { stringValue?: string };
+        employeeId?: { stringValue?: string };
+        photoStorage?: { stringValue?: string };
+        driveFolderId?: { stringValue?: string };
+        driveFileId?: { stringValue?: string };
+        driveFilePath?: { stringValue?: string };
+        driveWebViewLink?: { stringValue?: string };
+        driveImageUrl?: { stringValue?: string };
+      };
+    };
+    const savedFields = activityDocJson.fields || {};
+    if (
+      !uploader.isMainAdmin &&
+      !allowOfficeAdminScope &&
+      savedFields.workerId?.stringValue &&
+      savedFields.workerId.stringValue !== user.uid
+    ) {
+      return {
+        status: 'failed',
+        activityId,
+        httpStatus: 403,
+        error: 'You can only link photos for your own Field Activity records.',
+      };
+    }
+
+    const existingDriveFileId = savedFields.driveFileId?.stringValue;
+    if (
+      savedFields.photoStorage?.stringValue === 'google_drive' &&
+      existingDriveFileId &&
+      isValidDriveId(existingDriveFileId)
+    ) {
+      return {
+        status: 'synced',
+        activityId,
+        httpStatus: 200,
+        driveFields: {
+          hasPhoto: true,
+          photoStorage: 'google_drive',
+          driveFolderId:
+            savedFields.driveFolderId?.stringValue &&
+            isValidDriveId(savedFields.driveFolderId.stringValue)
+              ? savedFields.driveFolderId.stringValue
+              : '',
+          driveFileId: existingDriveFileId,
+          driveFilePath:
+            savedFields.driveFilePath?.stringValue ||
+            `${DEFAULT_DRIVE_FOLDER_NAME}/${activityId}.jpg`,
+          driveWebViewLink:
+            savedFields.driveWebViewLink?.stringValue ||
+            `https://drive.google.com/file/d/${existingDriveFileId}/view`,
+          driveImageUrl:
+            savedFields.driveImageUrl?.stringValue ||
+            `https://drive.google.com/thumbnail?id=${existingDriveFileId}&sz=w1600`,
+        },
+      };
+    }
+
+    const targetFolderId = storedConfig?.folderId || '';
+    const folderName = storedConfig?.folderName || DEFAULT_DRIVE_FOLDER_NAME;
+    const workerName =
+      (savedFields.workerName?.stringValue &&
+        savedFields.workerName.stringValue.trim()) ||
+      uploader.workerName ||
+      user.email;
+    const employeeId =
+      (savedFields.employeeId?.stringValue &&
+        savedFields.employeeId.stringValue.trim()) ||
+      uploader.employeeId ||
+      'OCA';
+    const employeeFolderName = buildEmployeeDriveFolderName(
+      workerName,
+      employeeId
+    );
+
+    let foundFileId = '';
+    let foundFileName = '';
+    let foundFolderId = targetFolderId;
+    let foundSubfolderName = '';
+    let foundWebViewLink = '';
+
+    const webhook = getConfiguredMainDriveWebhook();
+    if (webhook && isValidDriveId(targetFolderId)) {
+      const hookRes = await callAppsScriptWebhook(webhook.url, {
+        action: 'find',
+        secret: webhook.secret,
+        folderId: targetFolderId,
+        subfolderName: employeeFolderName,
+        activityId,
+      });
+      if (hookRes.ok) {
+        let hookData: {
+          fileId?: string;
+          folderId?: string;
+          folderName?: string;
+          name?: string;
+          webViewLink?: string;
+          error?: string;
+        } = {};
+        try {
+          hookData = JSON.parse(hookRes.text);
+        } catch {
+          hookData = {};
+        }
+        if (hookData.fileId && isValidDriveId(hookData.fileId)) {
+          foundFileId = hookData.fileId;
+          foundFileName = hookData.name || `${activityId}.jpg`;
+          if (hookData.folderId && isValidDriveId(hookData.folderId)) {
+            foundFolderId = hookData.folderId;
+            foundSubfolderName = (hookData.folderName || employeeFolderName).trim();
+          }
+          if (
+            hookData.webViewLink &&
+            hookData.webViewLink.startsWith('https://drive.google.com/')
+          ) {
+            foundWebViewLink = hookData.webViewLink;
+          }
+        }
+      }
+    }
+
+    const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
+    if (!foundFileId && mainDriveToken) {
+      const escapedActId = escapeDriveQueryValue(activityId);
+      const q = encodeURIComponent(
+        `name contains '${escapedActId}' and mimeType contains 'image/' and trashed = false`
+      );
+      const listRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents,webViewLink)&pageSize=5`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${mainDriveToken}` },
+        }
+      );
+      if (listRes.ok) {
+        const listJson = (await listRes.json()) as {
+          files?: Array<{
+            id?: string;
+            name?: string;
+            parents?: string[];
+            webViewLink?: string;
+          }>;
+        };
+        const match = listJson.files?.find((f) => f.id && isValidDriveId(f.id));
+        if (match?.id) {
+          foundFileId = match.id;
+          foundFileName = match.name || `${activityId}.jpg`;
+          const parentId = match.parents?.[0];
+          if (parentId && isValidDriveId(parentId)) {
+            foundFolderId = parentId;
+            foundSubfolderName =
+              parentId !== targetFolderId ? employeeFolderName : '';
+          }
+          foundWebViewLink =
+            match.webViewLink &&
+            match.webViewLink.startsWith('https://drive.google.com/')
+              ? match.webViewLink
+              : '';
+        }
+      }
+    }
+
+    if (!foundFileId) {
+      return {
+        status: 'pending',
+        activityId,
+        httpStatus: 404,
+        error:
+          'Could not automatically locate this photo via the Drive relay. Open the photo in Google Drive, copy its link, and paste it below to attach it directly.',
+      };
+    }
+
+    const driveWebViewLink = (
+      foundWebViewLink || `https://drive.google.com/file/d/${foundFileId}/view`
+    ).slice(0, 500);
+    const driveImageUrl = `https://drive.google.com/thumbnail?id=${foundFileId}&sz=w1600`;
+    const driveFilePath = (
+      foundSubfolderName
+        ? `${folderName}/${foundSubfolderName}/${foundFileName}`
+        : `${folderName}/${foundFileName}`
+    ).slice(0, 300);
+
+    const linkResult = await linkDrivePhotoToFirestoreActivity({
+      idToken: user.idToken,
+      uid: user.uid,
+      activityId,
+      driveFolderId: foundFolderId,
+      driveFileId: foundFileId,
+      driveFilePath,
+      driveWebViewLink,
+      driveImageUrl,
+      existingFields: savedFields as Record<string, unknown>,
+    });
+
+    if (!linkResult.ok) {
+      return {
+        status: 'failed',
+        activityId,
+        httpStatus: 502,
+        error: linkResult.error,
+      };
+    }
+
+    return {
+      status: 'synced',
+      activityId,
+      httpStatus: 200,
+      driveFields: {
+        hasPhoto: true,
+        photoStorage: 'google_drive',
+        driveFolderId: foundFolderId,
+        driveFileId: foundFileId,
+        driveFilePath,
+        driveWebViewLink,
+        driveImageUrl,
+      },
+    };
+  }
+
   app.post('/api/drive/relink-photo', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -2103,74 +2410,88 @@ export async function createApp(): Promise<{
         res.status(400).json({ error: 'Valid activityId is required.' });
         return;
       }
-      const activityId = body.activityId;
 
-      const activityDocRes = await fetch(
-        getFirestoreDocumentUrl('field_activities', activityId),
-        {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${userVerification.user.idToken}` },
-        }
+      const storedConfig = await fetchStoredDriveConfigFromFirestore(
+        userVerification.user.idToken
       );
-      if (!activityDocRes.ok) {
-        res.status(activityDocRes.status === 404 ? 404 : 403).json({
-          error:
-            activityDocRes.status === 404
-              ? 'Field activity record was not found in Firestore.'
-              : 'You do not have permission to access this Field Activity record.',
-        });
-        return;
-      }
 
-      const activityDocJson = (await activityDocRes.json()) as {
-        fields?: {
-          workerId?: { stringValue?: string };
-          workerName?: { stringValue?: string };
-          employeeId?: { stringValue?: string };
-          photoStorage?: { stringValue?: string };
-          driveFolderId?: { stringValue?: string };
-          driveFileId?: { stringValue?: string };
-          driveFilePath?: { stringValue?: string };
-          driveWebViewLink?: { stringValue?: string };
-          driveImageUrl?: { stringValue?: string };
-        };
-      };
-      const savedFields = activityDocJson.fields || {};
-      if (
-        !uploaderCheck.isMainAdmin &&
-        savedFields.workerId?.stringValue &&
-        savedFields.workerId.stringValue !== userVerification.user.uid
-      ) {
-        res.status(403).json({
-          error: 'You can only link photos for your own Field Activity records.',
-        });
-        return;
-      }
+      const result = await findAndLinkDrivePhotoServer({
+        activityId: body.activityId,
+        user: userVerification.user,
+        uploader: uploaderCheck,
+        allowOfficeAdminScope: Boolean(uploaderCheck.isOfficeAdmin),
+        storedConfig,
+      });
 
-      const existingDriveFileId = savedFields.driveFileId?.stringValue;
-      if (
-        savedFields.photoStorage?.stringValue === 'google_drive' &&
-        existingDriveFileId &&
-        isValidDriveId(existingDriveFileId)
-      ) {
+      if (result.status === 'synced' && result.driveFields) {
         res.json({
           found: true,
           firestoreLinked: true,
-          driveFolderId:
-            savedFields.driveFolderId?.stringValue &&
-            isValidDriveId(savedFields.driveFolderId.stringValue)
-              ? savedFields.driveFolderId.stringValue
-              : '',
-          driveFileId: existingDriveFileId,
-          driveFilePath:
-            savedFields.driveFilePath?.stringValue ||
-            `${DEFAULT_DRIVE_FOLDER_NAME}/${activityId}.jpg`,
-          driveWebViewLink:
-            savedFields.driveWebViewLink?.stringValue ||
-            `https://drive.google.com/file/d/${existingDriveFileId}/view`,
-          driveImageUrl:
-            savedFields.driveImageUrl?.stringValue ||
-            `https://drive.google.com/thumbnail?id=${existingDriveFileId}&sz=w1600`,
+          driveFolderId: result.driveFields.driveFolderId,
+          driveFileId: result.driveFields.driveFileId,
+          driveFilePath: result.driveFields.driveFilePath,
+          driveWebViewLink: result.driveFields.driveWebViewLink,
+          driveImageUrl: result.driveFields.driveImageUrl,
+        });
+        return;
+      }
+
+      if (result.status === 'pending') {
+        res.status(404).json({
+          found: false,
+          error: result.error,
+        });
+        return;
+      }
+
+      res.status(result.httpStatus).json({
+        ...(result.httpStatus === 502
+          ? { found: true, firestoreLinked: false }
+          : {}),
+        error: result.error,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to search Google Drive for this field photo.',
+      });
+    }
+  });
+
+  app.post('/api/drive/auto-sync-links', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const userVerification = await verifyFirebaseUser(req);
+      if (!userVerification.ok) {
+        res
+          .status(userVerification.status)
+          .json({ error: userVerification.error });
+        return;
+      }
+
+      const uploaderCheck = await verifyAuthorizedUploader(userVerification.user);
+      if (!uploaderCheck.ok) {
+        res.status(403).json({ error: uploaderCheck.error });
+        return;
+      }
+
+      const body = (req.body || {}) as { activityIds?: unknown };
+      if (!Array.isArray(body.activityIds)) {
+        res.status(400).json({ error: 'activityIds array is required.' });
+        return;
+      }
+
+      const uniqueIds = Array.from(
+        new Set(
+          body.activityIds.filter((id): id is string => isValidDriveId(id))
+        )
+      ).slice(0, 25);
+
+      if (uniqueIds.length === 0) {
+        res.json({
+          checked: 0,
+          synced: [],
+          pending: [],
+          failed: [],
         });
         return;
       }
@@ -2178,162 +2499,61 @@ export async function createApp(): Promise<{
       const storedConfig = await fetchStoredDriveConfigFromFirestore(
         userVerification.user.idToken
       );
-      const targetFolderId = storedConfig?.folderId || '';
-      const folderName = storedConfig?.folderName || DEFAULT_DRIVE_FOLDER_NAME;
-      const workerName =
-        (savedFields.workerName?.stringValue &&
-          savedFields.workerName.stringValue.trim()) ||
-        uploaderCheck.workerName ||
-        userVerification.user.email;
-      const employeeId =
-        (savedFields.employeeId?.stringValue &&
-          savedFields.employeeId.stringValue.trim()) ||
-        uploaderCheck.employeeId ||
-        'OCA';
-      const employeeFolderName = buildEmployeeDriveFolderName(
-        workerName,
-        employeeId
-      );
 
-      let foundFileId = '';
-      let foundFileName = '';
-      let foundFolderId = targetFolderId;
-      let foundSubfolderName = '';
-      let foundWebViewLink = '';
+      // Firestore rules enforce office_admin scope using the caller's idToken.
+      const allowOfficeAdminScope = Boolean(uploaderCheck.isOfficeAdmin);
 
-      const webhook = getConfiguredMainDriveWebhook();
-      if (webhook && isValidDriveId(targetFolderId)) {
-        const hookRes = await callAppsScriptWebhook(webhook.url, {
-          action: 'find',
-          secret: webhook.secret,
-          folderId: targetFolderId,
-          subfolderName: employeeFolderName,
-          activityId,
-        });
-        if (hookRes.ok) {
-          let hookData: {
-            fileId?: string;
-            folderId?: string;
-            folderName?: string;
-            name?: string;
-            webViewLink?: string;
-            error?: string;
-          } = {};
-          try {
-            hookData = JSON.parse(hookRes.text);
-          } catch {
-            hookData = {};
-          }
-          if (hookData.fileId && isValidDriveId(hookData.fileId)) {
-            foundFileId = hookData.fileId;
-            foundFileName = hookData.name || `${activityId}.jpg`;
-            if (hookData.folderId && isValidDriveId(hookData.folderId)) {
-              foundFolderId = hookData.folderId;
-              foundSubfolderName = (hookData.folderName || employeeFolderName).trim();
-            }
-            if (
-              hookData.webViewLink &&
-              hookData.webViewLink.startsWith('https://drive.google.com/')
-            ) {
-              foundWebViewLink = hookData.webViewLink;
-            }
+      const synced: Array<{
+        activityId: string;
+        driveFields: NonNullable<DriveRelinkResult['driveFields']>;
+      }> = [];
+      const pending: string[] = [];
+      const failed: Array<{ activityId: string; error: string }> = [];
+
+      const concurrency = 4;
+      for (let i = 0; i < uniqueIds.length; i += concurrency) {
+        const chunk = uniqueIds.slice(i, i + concurrency);
+        const results = await Promise.all(
+          chunk.map((activityId) =>
+            findAndLinkDrivePhotoServer({
+              activityId,
+              user: userVerification.user,
+              uploader: uploaderCheck,
+              allowOfficeAdminScope,
+              storedConfig,
+            }).catch(
+              (): DriveRelinkResult => ({
+                status: 'failed',
+                activityId,
+                httpStatus: 500,
+                error: 'Unexpected error while syncing photo link from Drive.',
+              })
+            )
+          )
+        );
+        for (const r of results) {
+          if (r.status === 'synced' && r.driveFields) {
+            synced.push({ activityId: r.activityId, driveFields: r.driveFields });
+          } else if (r.status === 'pending') {
+            pending.push(r.activityId);
+          } else {
+            failed.push({
+              activityId: r.activityId,
+              error: r.error || 'Failed to sync photo link.',
+            });
           }
         }
-      }
-
-      const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
-      if (!foundFileId && mainDriveToken) {
-        const escapedActId = escapeDriveQueryValue(activityId);
-        const q = encodeURIComponent(
-          `name contains '${escapedActId}' and mimeType contains 'image/' and trashed = false`
-        );
-        const listRes = await fetch(
-          `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents,webViewLink)&pageSize=5`,
-          {
-            method: 'GET',
-            headers: { Authorization: `Bearer ${mainDriveToken}` },
-          }
-        );
-        if (listRes.ok) {
-          const listJson = (await listRes.json()) as {
-            files?: Array<{
-              id?: string;
-              name?: string;
-              parents?: string[];
-              webViewLink?: string;
-            }>;
-          };
-          const match = listJson.files?.find((f) => f.id && isValidDriveId(f.id));
-          if (match?.id) {
-            foundFileId = match.id;
-            foundFileName = match.name || `${activityId}.jpg`;
-            const parentId = match.parents?.[0];
-            if (parentId && isValidDriveId(parentId)) {
-              foundFolderId = parentId;
-              foundSubfolderName =
-                parentId !== targetFolderId ? employeeFolderName : '';
-            }
-            foundWebViewLink =
-              match.webViewLink &&
-              match.webViewLink.startsWith('https://drive.google.com/')
-                ? match.webViewLink
-                : '';
-          }
-        }
-      }
-
-      if (!foundFileId) {
-        res.status(404).json({
-          found: false,
-          error:
-            'Could not automatically locate this photo via the Drive relay. Open the photo in Google Drive, copy its link, and paste it below to attach it directly.',
-        });
-        return;
-      }
-
-      const driveWebViewLink = (
-        foundWebViewLink || `https://drive.google.com/file/d/${foundFileId}/view`
-      ).slice(0, 500);
-      const driveImageUrl = `https://drive.google.com/thumbnail?id=${foundFileId}&sz=w1600`;
-      const driveFilePath = (
-        foundSubfolderName
-          ? `${folderName}/${foundSubfolderName}/${foundFileName}`
-          : `${folderName}/${foundFileName}`
-      ).slice(0, 300);
-
-      const linkResult = await linkDrivePhotoToFirestoreActivity({
-        idToken: userVerification.user.idToken,
-        uid: userVerification.user.uid,
-        activityId,
-        driveFolderId: foundFolderId,
-        driveFileId: foundFileId,
-        driveFilePath,
-        driveWebViewLink,
-        driveImageUrl,
-        existingFields: savedFields as Record<string, unknown>,
-      });
-
-      if (!linkResult.ok) {
-        res.status(502).json({
-          found: true,
-          firestoreLinked: false,
-          error: linkResult.error,
-        });
-        return;
       }
 
       res.json({
-        found: true,
-        firestoreLinked: true,
-        driveFolderId: foundFolderId,
-        driveFileId: foundFileId,
-        driveFilePath,
-        driveWebViewLink,
-        driveImageUrl,
+        checked: uniqueIds.length,
+        synced,
+        pending,
+        failed,
       });
     } catch {
       res.status(500).json({
-        error: 'Unable to search Google Drive for this field photo.',
+        error: 'Unable to auto-sync pending Google Drive photo links.',
       });
     }
   });

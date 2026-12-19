@@ -488,6 +488,37 @@ export async function relinkActivityPhotoFromDrive(
   });
 }
 
+export interface AutoSyncDriveLinksResult {
+  checked: number;
+  synced: Array<{
+    activityId: string;
+    driveFields: {
+      hasPhoto: true;
+      photoStorage: 'google_drive';
+      driveFolderId: string;
+      driveFileId: string;
+      driveFilePath: string;
+      driveWebViewLink: string;
+      driveImageUrl: string;
+    };
+  }>;
+  pending: string[];
+  failed: Array<{ activityId: string; error: string }>;
+}
+
+export async function autoSyncPendingDriveLinks(
+  activityIds: string[]
+): Promise<AutoSyncDriveLinksResult> {
+  return callBackendDriveApi<AutoSyncDriveLinksResult>(
+    '/api/drive/auto-sync-links',
+    {
+      method: 'POST',
+      driveToken: getDriveAccessToken(),
+      body: { activityIds: activityIds.slice(0, 25) },
+    }
+  );
+}
+
 export async function shareMainDriveFolderWithWorkers(
   folderId: string,
   workerEmails: string[]
