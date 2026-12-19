@@ -4,16 +4,23 @@ import {
   ExternalLink,
   Flag,
   FolderOpen,
+  Link2,
   Loader2,
   MapPin,
+  Search,
   X,
 } from 'lucide-react';
 import { safeJpegDataUrl } from '../../lib/cameraGps';
 import {
   adminUpdateActivityVerification,
   fetchActivityPhotoById,
+  linkExistingDrivePhotoToActivity,
 } from '../../lib/firebase';
-import { getDriveImageCandidateUrls } from '../../lib/googleDrive';
+import {
+  getDriveImageCandidateUrls,
+  parseDriveFileId,
+  relinkActivityPhotoFromDrive,
+} from '../../lib/googleDrive';
 import {
   ActivityPhoto,
   FieldActivity,
@@ -35,20 +42,31 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   onClose,
   onUpdated,
 }) => {
+  const [linkedPatch, setLinkedPatch] = useState<Partial<FieldActivity> | null>(
+    null
+  );
+  const displayActivity = useMemo(
+    () => (linkedPatch ? { ...activity, ...linkedPatch } : activity),
+    [activity, linkedPatch]
+  );
+
   const driveCandidates = useMemo(
     () =>
       offlineImageData
         ? []
-        : getDriveImageCandidateUrls(activity.driveFileId, activity.driveImageUrl),
-    [offlineImageData, activity.driveFileId, activity.driveImageUrl]
+        : getDriveImageCandidateUrls(
+            displayActivity.driveFileId,
+            displayActivity.driveImageUrl
+          ),
+    [offlineImageData, displayActivity.driveFileId, displayActivity.driveImageUrl]
   );
   const isDriveStored =
-    Boolean(activity.driveFileId || activity.driveWebViewLink) ||
-    activity.photoStorage === 'google_drive';
+    Boolean(displayActivity.driveFileId || displayActivity.driveWebViewLink) ||
+    displayActivity.photoStorage === 'google_drive';
   const isPendingDriveUpload =
     !offlineImageData &&
     !isDriveStored &&
-    activity.photoStorage === 'pending_drive';
+    displayActivity.photoStorage === 'pending_drive';
 
   const [photo, setPhoto] = useState<ActivityPhoto | null>(null);
   const [loading, setLoading] = useState(
@@ -57,13 +75,24 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   const [driveCandidateIdx, setDriveCandidateIdx] = useState(0);
   const [useDrivePreviewFrame, setUseDrivePreviewFrame] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [relinkInput, setRelinkInput] = useState('');
+  const [relinking, setRelinking] = useState(false);
+  const [relinkError, setRelinkError] = useState('');
+  const [relinkSuccess, setRelinkSuccess] = useState('');
   const [adminNotes, setAdminNotes] = useState(activity.adminNotes || '');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
+    setLinkedPatch(null);
+    setRelinkInput('');
+    setRelinkError('');
+    setRelinkSuccess('');
+  }, [activity.id]);
+
+  useEffect(() => {
     setDriveCandidateIdx(0);
     setUseDrivePreviewFrame(false);
-  }, [activity.id, activity.driveFileId]);
+  }, [displayActivity.id, displayActivity.driveFileId]);
 
   useEffect(() => {
     let active = true;
@@ -101,16 +130,72 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
       : null;
   const imageSrc = localOrLegacySrc || activeDriveImgSrc;
   const safeDriveFileId =
-    activity.driveFileId && /^[a-zA-Z0-9_-]+$/.test(activity.driveFileId)
-      ? activity.driveFileId
+    displayActivity.driveFileId &&
+    /^[a-zA-Z0-9_-]+$/.test(displayActivity.driveFileId)
+      ? displayActivity.driveFileId
       : '';
   const safeDriveViewLink =
-    activity.driveWebViewLink &&
-    activity.driveWebViewLink.startsWith('https://drive.google.com/')
-      ? activity.driveWebViewLink
+    displayActivity.driveWebViewLink &&
+    displayActivity.driveWebViewLink.startsWith('https://drive.google.com/')
+      ? displayActivity.driveWebViewLink
       : safeDriveFileId
         ? `https://drive.google.com/file/d/${safeDriveFileId}/view`
         : '';
+
+  const handleAutoRelinkFromDrive = async () => {
+    setRelinking(true);
+    setRelinkError('');
+    setRelinkSuccess('');
+    try {
+      const result = await relinkActivityPhotoFromDrive(activity.id);
+      setLinkedPatch({
+        hasPhoto: true,
+        photoStorage: 'google_drive',
+        ...(result.driveFolderId ? { driveFolderId: result.driveFolderId } : {}),
+        driveFileId: result.driveFileId,
+        driveFilePath: result.driveFilePath,
+        driveWebViewLink: result.driveWebViewLink,
+        driveImageUrl: result.driveImageUrl,
+      });
+      setRelinkSuccess('Google Drive photo found and linked to this activity.');
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      setRelinkError(
+        err instanceof Error
+          ? err.message
+          : 'Could not find the photo automatically in Google Drive.'
+      );
+    } finally {
+      setRelinking(false);
+    }
+  };
+
+  const handleManualAttachDriveLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRelinkError('');
+    setRelinkSuccess('');
+    const parsedId = parseDriveFileId(relinkInput);
+    if (!parsedId) {
+      setRelinkError(
+        'Paste a valid Google Drive file link (e.g. https://drive.google.com/file/d/.../view) or file ID.'
+      );
+      return;
+    }
+    setRelinking(true);
+    try {
+      const linked = await linkExistingDrivePhotoToActivity(activity, parsedId);
+      setLinkedPatch(linked);
+      setRelinkInput('');
+      setRelinkSuccess('Google Drive photo link saved to this activity.');
+      if (onUpdated) onUpdated();
+    } catch (err) {
+      setRelinkError(
+        err instanceof Error ? err.message : 'Failed to attach Google Drive link.'
+      );
+    } finally {
+      setRelinking(false);
+    }
+  };
 
   const handleReview = async (nextStatus: VerificationStatus) => {
     if (!isAdmin) return;
@@ -213,7 +298,7 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
                     Stored in Main Account Google Drive (Link Saved in Firebase)
                   </div>
                   <div className="text-[11px] font-mono text-emerald-800 truncate">
-                    {activity.driveFilePath || safeDriveViewLink}
+                    {displayActivity.driveFilePath || safeDriveViewLink}
                   </div>
                 </div>
               </div>
@@ -228,6 +313,64 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
                   Open in Google Drive
                 </a>
               )}
+            </div>
+          )}
+
+          {isPendingDriveUpload && (
+            <div className="p-4 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] space-y-3">
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-[#784905]">
+                  Photo Already in Google Drive? Link It Here
+                </div>
+                <p className="text-[11px] text-[#784905]/90 leading-relaxed">
+                  Activity ID:{' '}
+                  <span className="font-mono font-semibold">{activity.id}</span>
+                  . Try auto-finding the file in Google Drive, or paste its Google
+                  Drive share link below.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={relinking}
+                onClick={() => void handleAutoRelinkFromDrive()}
+                className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-50 transition-colors"
+              >
+                {relinking ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" />
+                )}
+                Auto-Find in Google Drive
+              </button>
+              <form
+                onSubmit={(e) => void handleManualAttachDriveLink(e)}
+                className="flex flex-col sm:flex-row gap-2"
+              >
+                <input
+                  type="text"
+                  value={relinkInput}
+                  onChange={(e) => setRelinkInput(e.target.value)}
+                  placeholder="Paste Google Drive photo link (drive.google.com/file/d/...)"
+                  className="min-h-[40px] flex-1 rounded-lg border border-[#E9CA79] bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
+                />
+                <button
+                  type="submit"
+                  disabled={relinking || !relinkInput.trim()}
+                  className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E9CA79] bg-white text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  Attach Link
+                </button>
+              </form>
+              {relinkError && (
+                <p className="text-xs text-red-700 font-medium">{relinkError}</p>
+              )}
+            </div>
+          )}
+
+          {relinkSuccess && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
+              {relinkSuccess}
             </div>
           )}
 

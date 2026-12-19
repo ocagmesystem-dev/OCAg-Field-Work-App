@@ -56,11 +56,6 @@ const firebaseConfig = JSON.parse(
   fs.readFileSync(configPath, 'utf8')
 ) as FirebaseAppletConfig;
 
-const BUNDLED_BACKUP_PATH = path.resolve(
-  import.meta.dirname,
-  'data',
-  'OCAg_Fieldwork_Backup_ninth-arbor-rg33w_2026-12-16.json'
-);
 const MAIN_ADMIN_EMAILS = new Set([PRIMARY_MAIN_ADMIN_EMAIL]);
 
 // Strictly in-memory Main Account Google Drive relay session (never written to disk or DB).
@@ -1983,6 +1978,261 @@ export async function createApp(): Promise<{
     }
   });
 
+  app.post('/api/drive/relink-photo', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const userVerification = await verifyFirebaseUser(req);
+      if (!userVerification.ok) {
+        res
+          .status(userVerification.status)
+          .json({ error: userVerification.error });
+        return;
+      }
+
+      const uploaderCheck = await verifyAuthorizedUploader(userVerification.user);
+      if (!uploaderCheck.ok) {
+        res.status(403).json({ error: uploaderCheck.error });
+        return;
+      }
+
+      const body = (req.body || {}) as { activityId?: unknown };
+      if (!isValidDriveId(body.activityId)) {
+        res.status(400).json({ error: 'Valid activityId is required.' });
+        return;
+      }
+      const activityId = body.activityId;
+
+      const activityDocRes = await fetch(
+        getFirestoreDocumentUrl('field_activities', activityId),
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${userVerification.user.idToken}` },
+        }
+      );
+      if (!activityDocRes.ok) {
+        res.status(activityDocRes.status === 404 ? 404 : 403).json({
+          error:
+            activityDocRes.status === 404
+              ? 'Field activity record was not found in Firestore.'
+              : 'You do not have permission to access this Field Activity record.',
+        });
+        return;
+      }
+
+      const activityDocJson = (await activityDocRes.json()) as {
+        fields?: {
+          workerId?: { stringValue?: string };
+          workerName?: { stringValue?: string };
+          employeeId?: { stringValue?: string };
+          photoStorage?: { stringValue?: string };
+          driveFolderId?: { stringValue?: string };
+          driveFileId?: { stringValue?: string };
+          driveFilePath?: { stringValue?: string };
+          driveWebViewLink?: { stringValue?: string };
+          driveImageUrl?: { stringValue?: string };
+        };
+      };
+      const savedFields = activityDocJson.fields || {};
+      if (
+        !uploaderCheck.isMainAdmin &&
+        savedFields.workerId?.stringValue &&
+        savedFields.workerId.stringValue !== userVerification.user.uid
+      ) {
+        res.status(403).json({
+          error: 'You can only link photos for your own Field Activity records.',
+        });
+        return;
+      }
+
+      const existingDriveFileId = savedFields.driveFileId?.stringValue;
+      if (
+        savedFields.photoStorage?.stringValue === 'google_drive' &&
+        existingDriveFileId &&
+        isValidDriveId(existingDriveFileId)
+      ) {
+        res.json({
+          found: true,
+          firestoreLinked: true,
+          driveFolderId:
+            savedFields.driveFolderId?.stringValue &&
+            isValidDriveId(savedFields.driveFolderId.stringValue)
+              ? savedFields.driveFolderId.stringValue
+              : '',
+          driveFileId: existingDriveFileId,
+          driveFilePath:
+            savedFields.driveFilePath?.stringValue ||
+            `${DEFAULT_DRIVE_FOLDER_NAME}/${activityId}.jpg`,
+          driveWebViewLink:
+            savedFields.driveWebViewLink?.stringValue ||
+            `https://drive.google.com/file/d/${existingDriveFileId}/view`,
+          driveImageUrl:
+            savedFields.driveImageUrl?.stringValue ||
+            `https://drive.google.com/thumbnail?id=${existingDriveFileId}&sz=w1600`,
+        });
+        return;
+      }
+
+      const storedConfig = await fetchStoredDriveConfigFromFirestore(
+        userVerification.user.idToken
+      );
+      const targetFolderId = storedConfig?.folderId || '';
+      const folderName = storedConfig?.folderName || DEFAULT_DRIVE_FOLDER_NAME;
+      const workerName =
+        (savedFields.workerName?.stringValue &&
+          savedFields.workerName.stringValue.trim()) ||
+        uploaderCheck.workerName ||
+        userVerification.user.email;
+      const employeeId =
+        (savedFields.employeeId?.stringValue &&
+          savedFields.employeeId.stringValue.trim()) ||
+        uploaderCheck.employeeId ||
+        'OCA';
+      const employeeFolderName = buildEmployeeDriveFolderName(
+        workerName,
+        employeeId
+      );
+
+      let foundFileId = '';
+      let foundFileName = '';
+      let foundFolderId = targetFolderId;
+      let foundSubfolderName = '';
+      let foundWebViewLink = '';
+
+      const webhook = getConfiguredMainDriveWebhook();
+      if (webhook && isValidDriveId(targetFolderId)) {
+        const hookRes = await callAppsScriptWebhook(webhook.url, {
+          action: 'find',
+          secret: webhook.secret,
+          folderId: targetFolderId,
+          subfolderName: employeeFolderName,
+          activityId,
+        });
+        if (hookRes.ok) {
+          let hookData: {
+            fileId?: string;
+            folderId?: string;
+            folderName?: string;
+            name?: string;
+            webViewLink?: string;
+            error?: string;
+          } = {};
+          try {
+            hookData = JSON.parse(hookRes.text);
+          } catch {
+            hookData = {};
+          }
+          if (hookData.fileId && isValidDriveId(hookData.fileId)) {
+            foundFileId = hookData.fileId;
+            foundFileName = hookData.name || `${activityId}.jpg`;
+            if (hookData.folderId && isValidDriveId(hookData.folderId)) {
+              foundFolderId = hookData.folderId;
+              foundSubfolderName = (hookData.folderName || employeeFolderName).trim();
+            }
+            if (
+              hookData.webViewLink &&
+              hookData.webViewLink.startsWith('https://drive.google.com/')
+            ) {
+              foundWebViewLink = hookData.webViewLink;
+            }
+          }
+        }
+      }
+
+      const mainDriveToken = mainAccountDriveRelay?.accessToken || null;
+      if (!foundFileId && mainDriveToken) {
+        const escapedActId = escapeDriveQueryValue(activityId);
+        const q = encodeURIComponent(
+          `name contains '${escapedActId}' and mimeType contains 'image/' and trashed = false`
+        );
+        const listRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,parents,webViewLink)&pageSize=5`,
+          {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${mainDriveToken}` },
+          }
+        );
+        if (listRes.ok) {
+          const listJson = (await listRes.json()) as {
+            files?: Array<{
+              id?: string;
+              name?: string;
+              parents?: string[];
+              webViewLink?: string;
+            }>;
+          };
+          const match = listJson.files?.find((f) => f.id && isValidDriveId(f.id));
+          if (match?.id) {
+            foundFileId = match.id;
+            foundFileName = match.name || `${activityId}.jpg`;
+            const parentId = match.parents?.[0];
+            if (parentId && isValidDriveId(parentId)) {
+              foundFolderId = parentId;
+              foundSubfolderName =
+                parentId !== targetFolderId ? employeeFolderName : '';
+            }
+            foundWebViewLink =
+              match.webViewLink &&
+              match.webViewLink.startsWith('https://drive.google.com/')
+                ? match.webViewLink
+                : '';
+          }
+        }
+      }
+
+      if (!foundFileId) {
+        res.status(404).json({
+          found: false,
+          error:
+            'Could not automatically locate this photo via the Drive relay. Open the photo in Google Drive, copy its link, and paste it below to attach it directly.',
+        });
+        return;
+      }
+
+      const driveWebViewLink = (
+        foundWebViewLink || `https://drive.google.com/file/d/${foundFileId}/view`
+      ).slice(0, 500);
+      const driveImageUrl = `https://drive.google.com/thumbnail?id=${foundFileId}&sz=w1600`;
+      const driveFilePath = (
+        foundSubfolderName
+          ? `${folderName}/${foundSubfolderName}/${foundFileName}`
+          : `${folderName}/${foundFileName}`
+      ).slice(0, 300);
+
+      const linkResult = await linkDrivePhotoToFirestoreActivity({
+        idToken: userVerification.user.idToken,
+        activityId,
+        driveFolderId: foundFolderId,
+        driveFileId: foundFileId,
+        driveFilePath,
+        driveWebViewLink,
+        driveImageUrl,
+      });
+
+      if (!linkResult.ok) {
+        res.status(502).json({
+          found: true,
+          firestoreLinked: false,
+          error: linkResult.error,
+        });
+        return;
+      }
+
+      res.json({
+        found: true,
+        firestoreLinked: true,
+        driveFolderId: foundFolderId,
+        driveFileId: foundFileId,
+        driveFilePath,
+        driveWebViewLink,
+        driveImageUrl,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to search Google Drive for this field photo.',
+      });
+    }
+  });
+
   app.post('/api/drive/ensure-employee-folders', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
@@ -2201,72 +2451,6 @@ export async function createApp(): Promise<{
       res
         .status(500)
         .json({ error: 'Unable to delete Google Drive file via backend.' });
-    }
-  });
-
-  app.get('/api/admin/bundled-backup/meta', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    try {
-      const verification = await verifyFirebaseAdmin(req);
-      if (!verification.ok) {
-        res.status(verification.status).json({ error: verification.error });
-        return;
-      }
-      if (!verification.admin.isPrimaryMainAccount) {
-        res.status(403).json({
-          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can access backup metadata.`,
-        });
-        return;
-      }
-      if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
-        res.json({ available: false });
-        return;
-      }
-      const parsed = JSON.parse(
-        fs.readFileSync(BUNDLED_BACKUP_PATH, 'utf8')
-      ) as {
-        version?: string;
-        exportedAtIso?: string;
-        sourceProjectId?: string;
-        exportedByEmail?: string;
-        counts?: Record<string, number>;
-      };
-      res.json({
-        available: true,
-        fileName: path.basename(BUNDLED_BACKUP_PATH),
-        version: parsed.version || null,
-        exportedAtIso: parsed.exportedAtIso || null,
-        sourceProjectId: parsed.sourceProjectId || null,
-        exportedByEmail: parsed.exportedByEmail || null,
-        counts: parsed.counts || {},
-      });
-    } catch {
-      res.status(500).json({ error: 'Unable to inspect bundled backup.' });
-    }
-  });
-
-  app.get('/api/admin/bundled-backup', async (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    try {
-      const verification = await verifyFirebaseAdmin(req);
-      if (!verification.ok) {
-        res.status(verification.status).json({ error: verification.error });
-        return;
-      }
-      if (!verification.admin.isPrimaryMainAccount) {
-        res.status(403).json({
-          error: `Only the Primary Main Account (${PRIMARY_MAIN_ADMIN_EMAIL}) can download bundled backups.`,
-        });
-        return;
-      }
-      if (!fs.existsSync(BUNDLED_BACKUP_PATH)) {
-        res.status(404).json({ error: 'Bundled backup file not found.' });
-        return;
-      }
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      fs.createReadStream(BUNDLED_BACKUP_PATH).pipe(res);
-    } catch {
-      res.status(500).json({ error: 'Unable to read bundled backup file.' });
     }
   });
 

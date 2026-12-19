@@ -1637,6 +1637,46 @@ export async function refreshWorkerActivitiesFromServer(
   return list;
 }
 
+export async function linkExistingDrivePhotoToActivity(
+  activity: FieldActivity,
+  driveFileId: string
+): Promise<NonNullable<FieldActivityUploadOutcome['driveFields']>> {
+  const cleanId = driveFileId.trim();
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(cleanId)) {
+    throw new Error('Please enter a valid Google Drive photo link or file ID.');
+  }
+  const employeeSegment =
+    activity.workerName && activity.employeeId
+      ? `${activity.workerName} (${activity.employeeId})`
+      : activity.workerName || 'Field Employee';
+  const safeFilePath = `OCA Fieldwork Photos/${employeeSegment}/${activity.id}.jpg`.slice(
+    0,
+    300
+  );
+  const driveFields: NonNullable<FieldActivityUploadOutcome['driveFields']> = {
+    hasPhoto: true,
+    photoStorage: 'google_drive',
+    driveFileId: cleanId,
+    driveFilePath: safeFilePath,
+    driveWebViewLink: `https://drive.google.com/file/d/${cleanId}/view`,
+    driveImageUrl: `https://drive.google.com/thumbnail?id=${cleanId}&sz=w1600`,
+  };
+  const path = `field_activities/${activity.id}`;
+  try {
+    await withTimeout(
+      updateDoc(doc(db, 'field_activities', activity.id), {
+        ...driveFields,
+        updatedAt: serverTimestamp(),
+      }),
+      20000,
+      'Linking Google Drive photo to field activity'
+    );
+    return driveFields;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function fetchActivityPhotoById(
   photoId: string
 ): Promise<ActivityPhoto | null> {

@@ -27,7 +27,7 @@ export default defineConfig(() => {
           short_name: 'OCA Fieldwork',
           description:
             'Office of the City Agriculturist field worker registration, GPS-embedded photo reporting, and offline sync across all 70 barangays of Maasin City.',
-          theme_color: '#0F766E',
+          theme_color: '#166B1A',
           background_color: '#F8FAFC',
           display: 'standalone',
           orientation: 'portrait',
@@ -60,7 +60,12 @@ export default defineConfig(() => {
           clientsClaim: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,geojson,woff,woff2}'],
-          globIgnores: ['**/oca_social_preview*', 'src/assets/**'],
+          globIgnores: [
+            '**/oca_social_preview*',
+            'src/assets/**',
+            '**/assets/aistudio/**',
+            'assets/aistudio/**',
+          ],
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
           runtimeCaching: [

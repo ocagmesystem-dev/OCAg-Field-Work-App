@@ -1479,8 +1479,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                               ? 'activity is'
                               : 'activities are'}{' '}
                             still marked <strong>Photo Pending</strong> in Firestore
-                            with no local queued copy. If the photo is already in Google
-                            Drive, tap Refresh to pull the latest status from the cloud.
+                            with no local queued copy. Tap the activity below to{' '}
+                            <strong>Auto-Find in Google Drive</strong> or paste its
+                            Drive link.
                           </span>
                         </div>
                         <button

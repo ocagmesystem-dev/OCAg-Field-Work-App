@@ -457,6 +457,37 @@ export function parseDriveFolderId(input: string): string | null {
   return null;
 }
 
+export function parseDriveFileId(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const fileMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]{8,128})/);
+  if (fileMatch?.[1]) {
+    return fileMatch[1];
+  }
+  const docMatch = trimmed.match(/\/d\/([a-zA-Z0-9_-]{8,128})/);
+  if (docMatch?.[1] && !trimmed.includes('/folders/')) {
+    return docMatch[1];
+  }
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{8,128})/);
+  if (idParamMatch?.[1] && !trimmed.includes('/folders/')) {
+    return idParamMatch[1];
+  }
+  if (/^[a-zA-Z0-9_-]{12,128}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+export async function relinkActivityPhotoFromDrive(
+  activityId: string
+): Promise<DriveUploadResult> {
+  return callBackendDriveApi<DriveUploadResult>('/api/drive/relink-photo', {
+    method: 'POST',
+    driveToken: getDriveAccessToken(),
+    body: { activityId },
+  });
+}
+
 export async function shareMainDriveFolderWithWorkers(
   folderId: string,
   workerEmails: string[]
