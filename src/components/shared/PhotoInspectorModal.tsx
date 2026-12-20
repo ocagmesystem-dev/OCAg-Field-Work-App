@@ -3,24 +3,16 @@ import {
   CheckCircle2,
   ExternalLink,
   Flag,
-  FolderOpen,
-  Link2,
+  Image as ImageIcon,
   Loader2,
   MapPin,
-  Search,
   X,
 } from 'lucide-react';
 import { safeJpegDataUrl } from '../../lib/cameraGps';
 import {
   adminUpdateActivityVerification,
   fetchActivityPhotoById,
-  linkExistingDrivePhotoToActivity,
 } from '../../lib/firebase';
-import {
-  getDriveImageCandidateUrls,
-  parseDriveFileId,
-  relinkActivityPhotoFromDrive,
-} from '../../lib/googleDrive';
 import {
   ActivityPhoto,
   FieldActivity,
@@ -35,6 +27,39 @@ interface PhotoInspectorModalProps {
   onUpdated?: () => void;
 }
 
+function getSafeFirebasePhotoUrl(url?: string): string {
+  if (
+    url &&
+    /^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//.test(
+      url
+    )
+  ) {
+    return url;
+  }
+  return '';
+}
+
+function getLegacyDriveImageCandidates(
+  driveFileId?: string,
+  primaryUrl?: string
+): string[] {
+  const candidates: string[] = [];
+  if (
+    primaryUrl &&
+    (primaryUrl.startsWith('https://drive.google.com/') ||
+      primaryUrl.startsWith('https://lh3.googleusercontent.com/'))
+  ) {
+    candidates.push(primaryUrl);
+  }
+  if (driveFileId && /^[a-zA-Z0-9_-]+$/.test(driveFileId)) {
+    const thumb = `https://drive.google.com/thumbnail?id=${driveFileId}&sz=w1600`;
+    const lh3 = `https://lh3.googleusercontent.com/d/${driveFileId}=w1600`;
+    if (!candidates.includes(thumb)) candidates.push(thumb);
+    if (!candidates.includes(lh3)) candidates.push(lh3);
+  }
+  return candidates;
+}
+
 export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   activity,
   offlineImageData,
@@ -42,61 +67,59 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   onClose,
   onUpdated,
 }) => {
-  const [linkedPatch, setLinkedPatch] = useState<Partial<FieldActivity> | null>(
-    null
-  );
-  const displayActivity = useMemo(
-    () => (linkedPatch ? { ...activity, ...linkedPatch } : activity),
-    [activity, linkedPatch]
+  const firebasePhotoUrl = getSafeFirebasePhotoUrl(activity.firebasePhotoUrl);
+  const isFirebaseStored =
+    Boolean(firebasePhotoUrl) || activity.photoStorage === 'firebase_storage';
+
+  const legacyDriveCandidates = useMemo(
+    () =>
+      offlineImageData || firebasePhotoUrl
+        ? []
+        : getLegacyDriveImageCandidates(
+            activity.driveFileId,
+            activity.driveImageUrl
+          ),
+    [offlineImageData, firebasePhotoUrl, activity.driveFileId, activity.driveImageUrl]
   );
 
-  const driveCandidates = useMemo(
-    () =>
-      offlineImageData
-        ? []
-        : getDriveImageCandidateUrls(
-            displayActivity.driveFileId,
-            displayActivity.driveImageUrl
-          ),
-    [offlineImageData, displayActivity.driveFileId, displayActivity.driveImageUrl]
-  );
-  const isDriveStored =
-    Boolean(displayActivity.driveFileId || displayActivity.driveWebViewLink) ||
-    displayActivity.photoStorage === 'google_drive';
-  const isPendingDriveUpload =
+  const isLegacyDriveStored =
+    !isFirebaseStored &&
+    (Boolean(activity.driveFileId || activity.driveWebViewLink) ||
+      activity.photoStorage === 'google_drive');
+
+  const isPendingUpload =
     !offlineImageData &&
-    !isDriveStored &&
-    displayActivity.photoStorage === 'pending_drive';
+    !isFirebaseStored &&
+    !isLegacyDriveStored &&
+    (activity.photoStorage === 'pending_firebase' ||
+      activity.photoStorage === 'pending_drive');
 
   const [photo, setPhoto] = useState<ActivityPhoto | null>(null);
   const [loading, setLoading] = useState(
-    !offlineImageData && !isDriveStored && !isPendingDriveUpload
+    !offlineImageData &&
+      !isFirebaseStored &&
+      !isLegacyDriveStored &&
+      !isPendingUpload
   );
-  const [driveCandidateIdx, setDriveCandidateIdx] = useState(0);
-  const [useDrivePreviewFrame, setUseDrivePreviewFrame] = useState(false);
+  const [legacyCandidateIdx, setLegacyCandidateIdx] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
-  const [relinkInput, setRelinkInput] = useState('');
-  const [relinking, setRelinking] = useState(false);
-  const [relinkError, setRelinkError] = useState('');
-  const [relinkSuccess, setRelinkSuccess] = useState('');
   const [adminNotes, setAdminNotes] = useState(activity.adminNotes || '');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setLinkedPatch(null);
-    setRelinkInput('');
-    setRelinkError('');
-    setRelinkSuccess('');
-  }, [activity.id]);
-
-  useEffect(() => {
-    setDriveCandidateIdx(0);
-    setUseDrivePreviewFrame(false);
-  }, [displayActivity.id, displayActivity.driveFileId]);
+    setLegacyCandidateIdx(0);
+    setAdminNotes(activity.adminNotes || '');
+    setErrorMsg('');
+  }, [activity.id, activity.adminNotes]);
 
   useEffect(() => {
     let active = true;
-    if (offlineImageData || isDriveStored || isPendingDriveUpload) {
+    if (
+      offlineImageData ||
+      isFirebaseStored ||
+      isLegacyDriveStored ||
+      isPendingUpload
+    ) {
       setLoading(false);
       return;
     }
@@ -114,88 +137,40 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
       })
       .catch((err) => {
         if (active) {
-          setErrorMsg(err instanceof Error ? err.message : 'Unable to load photo');
+          setErrorMsg(
+            err instanceof Error ? err.message : 'Unable to load photo'
+          );
           setLoading(false);
         }
       });
     return () => {
       active = false;
     };
-  }, [activity.photoId, offlineImageData, isDriveStored, isPendingDriveUpload]);
+  }, [
+    activity.photoId,
+    offlineImageData,
+    isFirebaseStored,
+    isLegacyDriveStored,
+    isPendingUpload,
+  ]);
 
-  const localOrLegacySrc = safeJpegDataUrl(offlineImageData || photo?.imageData);
-  const activeDriveImgSrc =
-    !offlineImageData && driveCandidates.length > 0
-      ? driveCandidates[driveCandidateIdx] || null
+  const localOrLegacyDocSrc = safeJpegDataUrl(offlineImageData || photo?.imageData);
+  const legacyDriveImgSrc =
+    !localOrLegacyDocSrc && !firebasePhotoUrl && legacyDriveCandidates.length > 0
+      ? legacyDriveCandidates[legacyCandidateIdx] || null
       : null;
-  const imageSrc = localOrLegacySrc || activeDriveImgSrc;
-  const safeDriveFileId =
-    displayActivity.driveFileId &&
-    /^[a-zA-Z0-9_-]+$/.test(displayActivity.driveFileId)
-      ? displayActivity.driveFileId
-      : '';
-  const safeDriveViewLink =
-    displayActivity.driveWebViewLink &&
-    displayActivity.driveWebViewLink.startsWith('https://drive.google.com/')
-      ? displayActivity.driveWebViewLink
-      : safeDriveFileId
-        ? `https://drive.google.com/file/d/${safeDriveFileId}/view`
+  const imageSrc = localOrLegacyDocSrc || firebasePhotoUrl || legacyDriveImgSrc;
+
+  const safeLegacyViewLink =
+    !firebasePhotoUrl &&
+    activity.driveWebViewLink &&
+    activity.driveWebViewLink.startsWith('https://drive.google.com/')
+      ? activity.driveWebViewLink
+      : !firebasePhotoUrl &&
+          activity.driveFileId &&
+          /^[a-zA-Z0-9_-]+$/.test(activity.driveFileId)
+        ? `https://drive.google.com/file/d/${activity.driveFileId}/view`
         : '';
-
-  const handleAutoRelinkFromDrive = async () => {
-    setRelinking(true);
-    setRelinkError('');
-    setRelinkSuccess('');
-    try {
-      const result = await relinkActivityPhotoFromDrive(activity.id);
-      setLinkedPatch({
-        hasPhoto: true,
-        photoStorage: 'google_drive',
-        ...(result.driveFolderId ? { driveFolderId: result.driveFolderId } : {}),
-        driveFileId: result.driveFileId,
-        driveFilePath: result.driveFilePath,
-        driveWebViewLink: result.driveWebViewLink,
-        driveImageUrl: result.driveImageUrl,
-      });
-      setRelinkSuccess('Google Drive photo found and linked to this activity.');
-      if (onUpdated) onUpdated();
-    } catch (err) {
-      setRelinkError(
-        err instanceof Error
-          ? err.message
-          : 'Could not find the photo automatically in Google Drive.'
-      );
-    } finally {
-      setRelinking(false);
-    }
-  };
-
-  const handleManualAttachDriveLink = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setRelinkError('');
-    setRelinkSuccess('');
-    const parsedId = parseDriveFileId(relinkInput);
-    if (!parsedId) {
-      setRelinkError(
-        'Paste a valid Google Drive file link (e.g. https://drive.google.com/file/d/.../view) or file ID.'
-      );
-      return;
-    }
-    setRelinking(true);
-    try {
-      const linked = await linkExistingDrivePhotoToActivity(activity, parsedId);
-      setLinkedPatch(linked);
-      setRelinkInput('');
-      setRelinkSuccess('Google Drive photo link saved to this activity.');
-      if (onUpdated) onUpdated();
-    } catch (err) {
-      setRelinkError(
-        err instanceof Error ? err.message : 'Failed to attach Google Drive link.'
-      );
-    } finally {
-      setRelinking(false);
-    }
-  };
 
   const handleReview = async (nextStatus: VerificationStatus) => {
     if (!isAdmin) return;
@@ -246,23 +221,20 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
                 <Loader2 className="w-6 h-6 animate-spin" />
                 <span className="text-xs">Loading GPS-stamped photo...</span>
               </div>
-            ) : useDrivePreviewFrame && safeDriveFileId ? (
-              <iframe
-                title={`Field work photo preview at Barangay ${activity.barangay}`}
-                src={`https://drive.google.com/file/d/${safeDriveFileId}/preview`}
-                className="w-full h-[360px] border-0 bg-slate-950"
-                allow="autoplay"
-              />
             ) : imageSrc ? (
               <img
                 src={imageSrc}
                 alt={`Field work at Barangay ${activity.barangay}`}
                 referrerPolicy="no-referrer"
                 onError={() => {
-                  if (!localOrLegacySrc && driveCandidateIdx + 1 < driveCandidates.length) {
-                    setDriveCandidateIdx((i) => i + 1);
-                  } else if (!localOrLegacySrc && safeDriveFileId) {
-                    setUseDrivePreviewFrame(true);
+                  if (
+                    !localOrLegacyDocSrc &&
+                    !firebasePhotoUrl &&
+                    legacyCandidateIdx + 1 < legacyDriveCandidates.length
+                  ) {
+                    setLegacyCandidateIdx((i) => i + 1);
+                  } else {
+                    setErrorMsg('Unable to display this photo right now.');
                   }
                 }}
                 className="w-full max-h-[400px] object-contain"
@@ -270,107 +242,74 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
             ) : (
               <div className="text-center py-12 px-4 text-slate-300 text-sm space-y-2">
                 <p>
-                  {isPendingDriveUpload
-                    ? 'Record saved in Field Activities. Photo is queued on the worker device and pending upload to their Google Drive folder.'
+                  {isPendingUpload
+                    ? 'Record saved in Field Activities. Photo is queued on the worker device and pending upload to Firebase Cloud Storage.'
                     : errorMsg || 'No photo attached to this record.'}
                 </p>
-                {safeDriveViewLink && (
+                {safeLegacyViewLink && (
                   <a
-                    href={safeDriveViewLink}
+                    href={safeLegacyViewLink}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-semibold hover:bg-slate-100"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
-                    Open Photo in Google Drive
+                    Open Archived Photo
                   </a>
                 )}
               </div>
             )}
           </div>
 
-          {!offlineImageData && isDriveStored && (
+          {!offlineImageData && isFirebaseStored && (
             <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="min-w-0 flex items-start gap-2.5">
-                <FolderOpen className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <ImageIcon className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-emerald-950">
-                    Stored in Main Account Google Drive (Link Saved in Firebase)
+                    Stored in Firebase Cloud Storage
                   </div>
                   <div className="text-[11px] font-mono text-emerald-800 truncate">
-                    {displayActivity.driveFilePath || safeDriveViewLink}
+                    {activity.firebaseStoragePath || `field_photos/${activity.workerId}/${activity.id}.jpg`}
                   </div>
                 </div>
               </div>
-              {safeDriveViewLink && (
+              {firebasePhotoUrl && (
                 <a
-                  href={safeDriveViewLink}
+                  href={firebasePhotoUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-xs font-semibold text-emerald-900 hover:bg-emerald-100/70 whitespace-nowrap shrink-0"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
-                  Open in Google Drive
+                  Open Full Photo
                 </a>
               )}
             </div>
           )}
 
-          {isPendingDriveUpload && (
-            <div className="p-4 rounded-xl bg-[#FEF9E7] border border-[#E9CA79] space-y-3">
-              <div className="space-y-1">
-                <div className="text-xs font-bold text-[#784905]">
-                  Photo Already in Google Drive? Link It Here
+          {!offlineImageData && !isFirebaseStored && isLegacyDriveStored && safeLegacyViewLink && (
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0 flex items-start gap-2.5">
+                <ImageIcon className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-800">
+                    Archived Pre-Migration Photo
+                  </div>
+                  <div className="text-[11px] font-mono text-slate-600 truncate">
+                    {activity.driveFilePath || safeLegacyViewLink}
+                  </div>
                 </div>
-                <p className="text-[11px] text-[#784905]/90 leading-relaxed">
-                  Activity ID:{' '}
-                  <span className="font-mono font-semibold">{activity.id}</span>
-                  . Try auto-finding the file in Google Drive, or paste its Google
-                  Drive share link below.
-                </p>
               </div>
-              <button
-                type="button"
-                disabled={relinking}
-                onClick={() => void handleAutoRelinkFromDrive()}
-                className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-50 transition-colors"
+              <a
+                href={safeLegacyViewLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap shrink-0"
               >
-                {relinking ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Search className="w-3.5 h-3.5" />
-                )}
-                Auto-Find in Google Drive
-              </button>
-              <form
-                onSubmit={(e) => void handleManualAttachDriveLink(e)}
-                className="flex flex-col sm:flex-row gap-2"
-              >
-                <input
-                  type="text"
-                  value={relinkInput}
-                  onChange={(e) => setRelinkInput(e.target.value)}
-                  placeholder="Paste Google Drive photo link (drive.google.com/file/d/...)"
-                  className="min-h-[40px] flex-1 rounded-lg border border-[#E9CA79] bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#166B1A]"
-                />
-                <button
-                  type="submit"
-                  disabled={relinking || !relinkInput.trim()}
-                  className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E9CA79] bg-white text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  Attach Link
-                </button>
-              </form>
-              {relinkError && (
-                <p className="text-xs text-red-700 font-medium">{relinkError}</p>
-              )}
-            </div>
-          )}
-
-          {relinkSuccess && (
-            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-900">
-              {relinkSuccess}
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open Archived Photo
+              </a>
             </div>
           )}
 

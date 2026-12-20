@@ -3,7 +3,6 @@ import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
-  reauthenticateWithPopup,
   signInWithPopup,
   signInWithRedirect,
   signOut,
@@ -22,7 +21,6 @@ import {
   getFirestore,
   initializeFirestore,
   limit,
-  onSnapshot,
   persistentLocalCache,
   persistentMultipleTabManager,
   query,
@@ -32,6 +30,13 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
+import {
+  deleteObject,
+  getDownloadURL,
+  getStorage,
+  ref as storageRef,
+  uploadBytes,
+} from 'firebase/storage';
 import firebaseConfig from 'virtual:firebase-config';
 import {
   CITY_AGRICULTURIST_OFFICE,
@@ -42,8 +47,6 @@ import {
   AdminAccessContext,
   AdminRole,
   AdminUser,
-  DriveFolderSharingMode,
-  DriveStorageConfig,
   FieldActivity,
   FieldWorkPlan,
   OfficeRecord,
@@ -53,21 +56,6 @@ import {
   WorkerProfile,
   WorkerStatus,
 } from '../types/fieldWork';
-import {
-  activateMainAccountDriveRelay,
-  clearDriveAccessToken,
-  deleteDriveFileIfAccessible,
-  fetchDriveAccountEmail,
-  getConnectedDriveEmail,
-  getDriveAccessToken,
-  GOOGLE_DRIVE_SCOPES,
-  MainDriveNotConfiguredError,
-  requestSeparateDriveAccountToken,
-  setDriveAccessToken,
-  setFirebaseIdTokenProvider,
-  setupMainAccountDriveFolder,
-  uploadFieldPhotoToDrive,
-} from './googleDrive';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'ocagmesystem@gmail.com';
 const BOOTSTRAP_MAIN_ADMIN_EMAILS = new Set([
@@ -310,22 +298,7 @@ export const db = (() => {
   }
 })();
 export const auth = getAuth(app);
-
-setFirebaseIdTokenProvider(async (forceRefresh = false) => {
-  if (!auth.currentUser) return null;
-  try {
-    return await auth.currentUser.getIdToken(forceRefresh);
-  } catch {
-    if (!forceRefresh) {
-      try {
-        return await auth.currentUser.getIdToken(true);
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-});
+export const storage = getStorage(app);
 
 export enum OperationType {
   CREATE = 'create',
@@ -495,29 +468,8 @@ export async function testConnection(): Promise<void> {
 
 export const PENDING_PORTAL_STORAGE_KEY = 'oca_pending_portal_v1';
 
-// Normal app sign-in requests ONLY basic Google identity (never Google Drive scopes),
-// so field workers never see Google Drive permission warnings.
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
-
-function captureGoogleDriveCredential(
-  result: Awaited<ReturnType<typeof signInWithPopup>> | null
-): string | null {
-  if (!result) return null;
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  if (credential?.accessToken) {
-    const signedInEmail = (result.user?.email || '').trim().toLowerCase();
-    if (signedInEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
-      setDriveAccessToken(credential.accessToken, result.user?.email || null);
-      void result.user
-        .getIdToken(false)
-        .then((idToken) => fetchDriveAccountEmail(credential.accessToken!, idToken))
-        .catch(() => undefined);
-      return credential.accessToken;
-    }
-  }
-  return null;
-}
 
 export function formatFirebaseAuthError(err: unknown): string {
   const code =
@@ -601,96 +553,10 @@ export async function consumeGoogleRedirectResult(): Promise<{
 }
 
 export async function switchGoogleAccount() {
-  clearDriveAccessToken();
   return signInWithPopup(auth, googleProvider);
 }
 
-export async function connectCurrentAccountDrive(): Promise<{
-  accessToken: string;
-  email: string | null;
-  relayActive?: boolean;
-  connectedAtIso?: string | null;
-}> {
-  const currentUser = auth.currentUser;
-  const clientId =
-    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
-  if (clientId) {
-    return requestSeparateDriveAccountToken(
-      clientId,
-      currentUser?.email || undefined
-    );
-  }
-
-  const driveProvider = new GoogleAuthProvider();
-  for (const scope of GOOGLE_DRIVE_SCOPES) {
-    driveProvider.addScope(scope);
-  }
-  if (currentUser?.email) {
-    driveProvider.setCustomParameters({
-      login_hint: currentUser.email,
-      prompt: 'consent',
-    });
-  } else {
-    driveProvider.setCustomParameters({ prompt: 'select_account' });
-  }
-
-  const result = currentUser
-    ? await reauthenticateWithPopup(currentUser, driveProvider)
-    : await signInWithPopup(auth, driveProvider);
-  const accessToken = captureGoogleDriveCredential(result);
-  if (!accessToken) {
-    throw new Error(
-      'Google Drive permission was not granted. Please allow Google Drive access when prompted.'
-    );
-  }
-  const relay = await activateMainAccountDriveRelay(accessToken);
-  return {
-    accessToken,
-    email: relay.email || result.user?.email || null,
-    relayActive: relay.relayActive,
-    connectedAtIso: relay.connectedAtIso,
-  };
-}
-
-export async function connectSeparateGoogleDriveAccount(
-  loginHint?: string
-): Promise<{
-  accessToken: string;
-  email: string | null;
-}> {
-  const clientId =
-    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
-  if (!clientId) {
-    throw new Error(
-      `To connect Google Drive, use the main "Connect Google Drive" button (or sign in directly as ${BOOTSTRAP_ADMIN_EMAIL}).`
-    );
-  }
-  return requestSeparateDriveAccountToken(clientId, loginHint);
-}
-
-export async function connectMainAccountDrive(): Promise<{
-  accessToken: string;
-  email: string | null;
-  relayActive?: boolean;
-  connectedAtIso?: string | null;
-}> {
-  const clientId =
-    (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || '';
-  if (clientId) {
-    return requestSeparateDriveAccountToken(clientId, BOOTSTRAP_ADMIN_EMAIL);
-  }
-  const currentUser = auth.currentUser;
-  if (
-    currentUser?.email &&
-    currentUser.email.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
-  ) {
-    return connectCurrentAccountDrive();
-  }
-  return connectSeparateGoogleDriveAccount(BOOTSTRAP_ADMIN_EMAIL);
-}
-
 export async function signOutUser() {
-  clearDriveAccessToken();
   clearCachedSession();
   return signOut(auth);
 }
@@ -1143,153 +1009,59 @@ export async function registerWorkerProfile(input: {
   }
 }
 
-const DRIVE_STORAGE_SETTING_REF = () => doc(db, 'app_settings', 'drive_storage');
-const DRIVE_STORAGE_CACHE_KEY = 'oca_main_drive_config_v1';
-
-export function loadCachedMainDriveStorageConfig(): DriveStorageConfig | null {
-  try {
-    const raw = localStorage.getItem(DRIVE_STORAGE_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as DriveStorageConfig;
-    return parsed?.folderId ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveCachedMainDriveStorageConfig(cfg: DriveStorageConfig | null): void {
-  try {
-    if (cfg?.folderId) {
-      localStorage.setItem(DRIVE_STORAGE_CACHE_KEY, JSON.stringify(cfg));
-    }
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-export async function fetchMainDriveStorageConfig(): Promise<DriveStorageConfig | null> {
-  const path = 'app_settings/drive_storage';
-  const docRef = DRIVE_STORAGE_SETTING_REF();
-  try {
-    const snap = await withTimeout(
-      getDoc(docRef),
-      7000,
-      'Main Drive storage settings lookup'
-    );
-    const data = snap.exists() ? (snap.data() as DriveStorageConfig) : null;
-    if (data) {
-      saveCachedMainDriveStorageConfig(data);
-    }
-    return data;
-  } catch (error) {
-    try {
-      const cached = await getDocFromCache(docRef);
-      if (cached.exists()) {
-        const data = cached.data() as DriveStorageConfig;
-        saveCachedMainDriveStorageConfig(data);
-        return data;
-      }
-    } catch {
-      // Ignore cache miss
-    }
-    const localCached = loadCachedMainDriveStorageConfig();
-    if (localCached) {
-      return localCached;
-    }
-    const msg = error instanceof Error ? error.message.toLowerCase() : '';
-    if (
-      (typeof navigator !== 'undefined' && !navigator.onLine) ||
-      msg.includes('offline') ||
-      msg.includes('unavailable')
-    ) {
-      return null;
-    }
-    handleFirestoreError(error, OperationType.GET, path);
-  }
-}
-
-export function subscribeMainDriveStorageConfig(
-  onUpdate: (config: DriveStorageConfig | null) => void,
-  onError?: (err: unknown) => void
-): () => void {
-  return onSnapshot(
-    DRIVE_STORAGE_SETTING_REF(),
-    (snap) => {
-      const data = snap.exists() ? (snap.data() as DriveStorageConfig) : null;
-      if (data) {
-        saveCachedMainDriveStorageConfig(data);
-      }
-      onUpdate(data);
-    },
-    (err) => {
-      if (onError) {
-        onError(err);
-      }
-    }
-  );
-}
-
-export async function adminSaveMainDriveStorageConfig(input: {
-  ownerEmail: string;
-  folderId: string;
-  folderName: string;
-  folderUrl: string;
-  sharingMode: DriveFolderSharingMode;
-}): Promise<DriveStorageConfig> {
-  const path = 'app_settings/drive_storage';
-  assertPrimaryMainAccount('configure central Google Drive storage');
-  const actorUid = auth.currentUser?.uid;
-  const actorEmail = auth.currentUser?.email?.trim().toLowerCase();
-  if (!actorUid || !actorEmail) {
-    throw new Error(`Sign in as the Primary Main Account (${BOOTSTRAP_ADMIN_EMAIL}) to save Google Drive storage settings.`);
-  }
-
-  const cleanOwnerEmail = input.ownerEmail.trim().toLowerCase().slice(0, 150);
-  const cleanFolderId = input.folderId.trim().slice(0, 128);
-  const cleanFolderName = input.folderName.trim().slice(0, 150);
-  const cleanFolderUrl = input.folderUrl.trim().slice(0, 500);
-
-  const payload = {
-    id: 'drive_storage' as const,
-    ownerEmail: cleanOwnerEmail,
-    folderId: cleanFolderId,
-    folderName: cleanFolderName,
-    folderUrl: cleanFolderUrl,
-    sharingMode: input.sharingMode,
-    updatedByUid: actorUid,
-    updatedByEmail: actorEmail.slice(0, 150),
-    updatedAt: serverTimestamp(),
-  };
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(DRIVE_STORAGE_SETTING_REF(), payload);
-    appendAuditLogToBatch(
-      batch,
-      'drive_storage_configured',
-      'app_settings',
-      'drive_storage',
-      `Configured Main Account Google Drive central folder "${cleanFolderName}" (${cleanFolderId}) owned by ${cleanOwnerEmail} (sharing=${input.sharingMode})`
-    );
-    await batch.commit();
-    return payload;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
-}
-
 export interface FieldActivityUploadOutcome {
   recordSaved: boolean;
   photoUploaded: boolean;
-  driveFields?: {
+  photoFields?: {
     hasPhoto: true;
-    photoStorage: 'google_drive';
-    driveFolderId?: string;
-    driveFileId: string;
-    driveFilePath: string;
-    driveWebViewLink: string;
-    driveImageUrl: string;
+    photoStorage: 'firebase_storage';
+    firebaseStoragePath: string;
+    firebasePhotoUrl: string;
   };
+}
+
+function dataUrlToImageBlob(dataUrl: string): { blob: Blob; ext: 'jpg' | 'png' | 'webp' } {
+  const match = dataUrl.match(
+    /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i
+  );
+  if (!match) {
+    throw new Error('Invalid image format. Please capture or upload a JPG, PNG, or WEBP photo.');
+  }
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const ext: 'jpg' | 'png' | 'webp' =
+    mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+  const cleanBase64 = match[2].replace(/\s+/g, '');
+  const binary = atob(cleanBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > 5 * 1024 * 1024) {
+    throw new Error('Photo must be smaller than 5 MB to upload to Firebase Storage.');
+  }
+  return { blob: new Blob([bytes], { type: mimeType }), ext };
+}
+
+export async function deleteFirebaseActivityPhoto(
+  storagePath?: string
+): Promise<boolean> {
+  if (!storagePath || !storagePath.startsWith('field_photos/')) {
+    return false;
+  }
+  try {
+    await deleteObject(storageRef(storage, storagePath));
+    return true;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '').toLowerCase()
+        : '';
+    if (code.includes('object-not-found')) {
+      return true;
+    }
+    return false;
+  }
 }
 
 async function ensureFreshAuthForWrite(force = false): Promise<void> {
@@ -1346,8 +1118,9 @@ function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
     'id', 'workerId', 'workerName', 'employeeId', 'department', 'barangay',
     'activityType', 'description', 'activityDate', 'timeLogged',
     'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
-    'photoId', 'hasPhoto', 'photoStorage', 'driveFolderId',
-    'driveFileId', 'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
+    'photoId', 'hasPhoto', 'photoStorage',
+    'firebaseStoragePath', 'firebasePhotoUrl',
+    'driveFolderId', 'driveFileId', 'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
     'transportationMode', 'transportationRate', 'mealAllowance',
     'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt',
   ]);
@@ -1398,7 +1171,9 @@ function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
     bad.push(`gpsSource invalid (${String(d.gpsSource)})`);
   }
   if (d.hasPhoto !== false) bad.push('hasPhoto must be false');
-  if (d.photoStorage !== 'pending_drive') bad.push('photoStorage must be pending_drive');
+  if (d.photoStorage !== 'pending_firebase') {
+    bad.push('photoStorage must be pending_firebase');
+  }
   if ('transportationMode' in d) str('transportationMode', 2, 60);
   if ('transportationRate' in d) num('transportationRate', 0, 50000);
   if ('mealAllowance' in d) num('mealAllowance', 0, 50000);
@@ -1407,10 +1182,30 @@ function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
   return bad;
 }
 
+function formatFirebaseStorageError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toLowerCase()
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+
+  if (code.includes('unauthorized')) {
+    return 'Firebase Storage denied uploading this photo. Confirm Firebase Storage is enabled and storage.rules are published in Firebase Console.';
+  }
+  if (code.includes('bucket-not-found') || code.includes('project-not-found')) {
+    return 'Firebase Storage bucket is not initialized yet. Enable Storage in Firebase Console for this project.';
+  }
+  if (code.includes('quota-exceeded')) {
+    return 'Firebase Storage quota reached temporarily. Try again later or check your Firebase billing plan.';
+  }
+  if (code.includes('retry-limit-exceeded') || code.includes('canceled')) {
+    return 'Photo upload interrupted by weak signal. It stays queued and will retry automatically.';
+  }
+  return msg || 'Failed to upload photo to Firebase Storage.';
+}
+
 export async function uploadFieldActivityWithPhoto(
-  activity: QueuedFieldActivity,
-  preloadedDriveConfig?: DriveStorageConfig | null,
-  options?: { skipDriveUpload?: boolean }
+  activity: QueuedFieldActivity
 ): Promise<FieldActivityUploadOutcome> {
   const liveUser = auth.currentUser;
   if (!liveUser) {
@@ -1464,7 +1259,6 @@ export async function uploadFieldActivityWithPhoto(
     : 0;
 
   // PHASE 1: Confirm or create field_activities/{id} on the Firestore SERVER FIRST.
-  // NEVER trigger Google Drive upload if the activity record is not safely written in Firestore!
   let existingActivity: Partial<FieldActivity> | null = null;
   try {
     const serverSnap = await withTimeout(
@@ -1480,15 +1274,13 @@ export async function uploadFieldActivityWithPhoto(
       typeof lookupErr === 'object' && lookupErr !== null && 'code' in lookupErr
         ? String((lookupErr as { code?: unknown }).code || '').toLowerCase()
         : '';
-    // Only proceed to setDoc if lookup returned permission-denied (non-existent doc under
-    // `resource != null` rule) or not-found. If offline/unavailable, abort before touching Drive.
     if (
       lookupCode.includes('unavailable') ||
       lookupCode.includes('deadline-exceeded') ||
       (lookupErr instanceof Error && lookupErr.message.toLowerCase().includes('timed out'))
     ) {
       throw new Error(
-        'Cannot reach Firestore to save this activity record yet. Photo upload to Google Drive was skipped.'
+        'Cannot reach Firestore to save this activity record yet. Photo upload was skipped and queued.'
       );
     }
   }
@@ -1496,35 +1288,31 @@ export async function uploadFieldActivityWithPhoto(
   if (existingActivity) {
     if (existingActivity.workerId && existingActivity.workerId !== liveUid) {
       throw new Error(
-        'This activity ID belongs to a different user. Photo upload to Google Drive was skipped.'
+        'This activity ID belongs to a different user. Photo upload was skipped.'
       );
     }
-    // Idempotency: if record AND Google Drive photo link are already saved, we are completely done.
+    // Idempotency: if photo is already linked in Firebase Storage (or legacy Drive), we are done.
     if (
-      existingActivity.photoStorage === 'google_drive' &&
-      Boolean(existingActivity.driveFileId)
+      existingActivity.photoStorage === 'firebase_storage' &&
+      existingActivity.firebaseStoragePath &&
+      existingActivity.firebasePhotoUrl
     ) {
       return {
         recordSaved: true,
         photoUploaded: true,
-        driveFields: {
+        photoFields: {
           hasPhoto: true,
-          photoStorage: 'google_drive',
-          ...(existingActivity.driveFolderId
-            ? { driveFolderId: existingActivity.driveFolderId }
-            : {}),
-          driveFileId: existingActivity.driveFileId as string,
-          driveFilePath:
-            existingActivity.driveFilePath ||
-            `OCA Fieldwork Photos/${activity.id}.jpg`,
-          driveWebViewLink:
-            existingActivity.driveWebViewLink ||
-            `https://drive.google.com/file/d/${existingActivity.driveFileId}/view`,
-          driveImageUrl:
-            existingActivity.driveImageUrl ||
-            `https://drive.google.com/thumbnail?id=${existingActivity.driveFileId}&sz=w1600`,
+          photoStorage: 'firebase_storage',
+          firebaseStoragePath: existingActivity.firebaseStoragePath,
+          firebasePhotoUrl: existingActivity.firebasePhotoUrl,
         },
       };
+    }
+    if (
+      existingActivity.photoStorage === 'google_drive' &&
+      Boolean(existingActivity.driveFileId)
+    ) {
+      return { recordSaved: true, photoUploaded: true };
     }
   } else {
     const pendingPayload: Record<string, unknown> = {
@@ -1543,7 +1331,7 @@ export async function uploadFieldActivityWithPhoto(
       gpsSource: activity.gpsSource === 'gps' ? 'gps' : 'approximate',
       photoId: activity.photoId,
       hasPhoto: false,
-      photoStorage: 'pending_drive',
+      photoStorage: 'pending_firebase',
       verificationStatus: 'submitted',
       adminNotes: '',
       createdAt: serverTimestamp(),
@@ -1588,7 +1376,6 @@ export async function uploadFieldActivityWithPhoto(
         if (!wasDenied) throw firstErr;
 
         // One automatic retry with force-refreshed token + server worker profile.
-        console.warn('field_activities create denied; retrying with fresh token + server profile');
         await ensureFreshAuthForWrite(true);
         const retryWorker = await readWorkerProfileAuthoritative(liveUid);
         if (retryWorker) {
@@ -1607,8 +1394,7 @@ export async function uploadFieldActivityWithPhoto(
           'Saving field activity record (retry)'
         );
       }
-      // Confirm the document is genuinely committed on the Firestore server (not only local cache)
-      // before allowing any Google Drive upload to run.
+
       const verifySnap = await withTimeout(
         getDocFromServer(activityRef),
         10000,
@@ -1616,7 +1402,7 @@ export async function uploadFieldActivityWithPhoto(
       );
       if (!verifySnap.exists()) {
         throw new Error(
-          'Field activity record was not confirmed in Firestore. Photo upload to Google Drive was skipped.'
+          'Field activity record was not confirmed in Firestore. Photo upload was skipped.'
         );
       }
     } catch (error) {
@@ -1713,7 +1499,7 @@ export async function uploadFieldActivityWithPhoto(
           `writing to project=${firebaseConfig.projectId}, database=${FIRESTORE_DATABASE_ID}`
         );
         throw new Error(
-          `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
+          `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded.`
         );
       }
       handleFirestoreError(
@@ -1724,132 +1510,63 @@ export async function uploadFieldActivityWithPhoto(
     }
   }
 
-  // Record is now safely saved in Firestore! If Drive isn't ready yet, stop here and keep photo queued.
-  if (options?.skipDriveUpload) {
-    return { recordSaved: true, photoUploaded: false };
+  // PHASE 2: Upload JPEG photo directly to Firebase Cloud Storage.
+  const ownerUid = existingActivity?.workerId || liveUid;
+  const { blob, ext } = dataUrlToImageBlob(activity.imageData);
+  const firebaseStoragePath = `field_photos/${ownerUid}/${activity.id}.${ext}`;
+  const fileRef = storageRef(storage, firebaseStoragePath);
+
+  let firebasePhotoUrl = '';
+  try {
+    await withTimeout(
+      uploadBytes(fileRef, blob, {
+        contentType: blob.type,
+        customMetadata: {
+          activityId: activity.id,
+          workerId: ownerUid,
+          barangay: safeBarangay,
+          activityDate: safeActivityDate,
+        },
+      }),
+      35000,
+      'Uploading photo to Firebase Storage'
+    );
+    firebasePhotoUrl = await withTimeout(
+      getDownloadURL(fileRef),
+      15000,
+      'Getting Firebase Storage photo URL'
+    );
+  } catch (storageErr) {
+    throw new Error(formatFirebaseStorageError(storageErr));
   }
-
-  // PHASE 2: Resolve central Drive folder config and upload photo into the employee's distinct folder.
-  let mainDriveConfig = preloadedDriveConfig?.folderId
-    ? preloadedDriveConfig
-    : await fetchMainDriveStorageConfig();
-
-  if (!mainDriveConfig?.folderId) {
-    const currentEmail = liveUser.email?.trim().toLowerCase() || '';
-    const connectedDriveEmail = (getConnectedDriveEmail() || '').trim().toLowerCase();
-    const isMainConnected =
-      Boolean(getDriveAccessToken()) &&
-      currentEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
-      (!connectedDriveEmail || connectedDriveEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase());
-
-    if (isMainConnected) {
-      const initialized = await setupMainAccountDriveFolder({
-        expectedMainEmail: BOOTSTRAP_ADMIN_EMAIL,
-        sharingMode: 'anyone_writer',
-      });
-      mainDriveConfig = await adminSaveMainDriveStorageConfig({
-        ownerEmail: initialized.ownerEmail,
-        folderId: initialized.folderId,
-        folderName: initialized.folderName,
-        folderUrl: initialized.folderUrl,
-        sharingMode: 'anyone_writer',
-      });
-    } else {
-      throw new MainDriveNotConfiguredError(
-        `Record saved in Field Activities, but Main Account Google Drive (${BOOTSTRAP_ADMIN_EMAIL}) is not initialized yet.`
-      );
-    }
-  }
-
-  const driveResult = await uploadFieldPhotoToDrive(
-    {
-      ...activity,
-      workerId: liveUid,
-      workerName: effectiveWorkerName,
-      employeeId: effectiveEmployeeId,
-      department: effectiveDepartment,
-    },
-    mainDriveConfig
-  );
-
-  // PHASE 3: Attach the Google Drive photo links onto the already-created field_activities document.
-  const safeWebViewLink =
-    driveResult.driveWebViewLink &&
-    driveResult.driveWebViewLink.startsWith('https://drive.google.com/')
-      ? driveResult.driveWebViewLink.slice(0, 500)
-      : `https://drive.google.com/file/d/${driveResult.driveFileId}/view`;
-  const safeImageUrl =
-    driveResult.driveImageUrl &&
-    /^https:\/\/(drive\.google\.com|lh3\.googleusercontent\.com)\//.test(
-      driveResult.driveImageUrl
-    )
-      ? driveResult.driveImageUrl.slice(0, 500)
-      : `https://drive.google.com/thumbnail?id=${driveResult.driveFileId}&sz=w1600`;
-  const safeFilePath = (
-    driveResult.driveFilePath || `OCA Fieldwork Photos/${activity.id}.jpg`
-  ).slice(0, 300);
-
-  const driveFields: NonNullable<FieldActivityUploadOutcome['driveFields']> = {
-    hasPhoto: true,
-    photoStorage: 'google_drive',
-    driveFileId: driveResult.driveFileId,
-    driveFilePath: safeFilePath,
-    driveWebViewLink: safeWebViewLink,
-    driveImageUrl: safeImageUrl,
-    ...(driveResult.driveFolderId &&
-    /^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFolderId)
-      ? { driveFolderId: driveResult.driveFolderId }
-      : {}),
-  };
 
   if (
-    !driveResult.driveFileId ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(driveResult.driveFileId)
+    !firebasePhotoUrl ||
+    !/^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//.test(
+      firebasePhotoUrl
+    )
   ) {
-    throw new Error(
-      'Google Drive upload did not return a valid file ID to link in Firebase.'
-    );
+    throw new Error('Firebase Storage did not return a valid photo URL.');
   }
 
-  // If the server already committed and verified the Drive link on Firestore atomically,
-  // skip the redundant client updateDoc round-trip!
-  if (driveResult.firestoreLinked === true) {
-    return { recordSaved: true, photoUploaded: true, driveFields };
-  }
-
-  const driveAttachPayload: Record<string, unknown> = {
-    ...driveFields,
-    updatedAt: serverTimestamp(),
+  // PHASE 3: Save the Firebase Storage path & download URL on field_activities/{id}.
+  const photoFields: NonNullable<FieldActivityUploadOutcome['photoFields']> = {
+    hasPhoto: true,
+    photoStorage: 'firebase_storage',
+    firebaseStoragePath,
+    firebasePhotoUrl,
   };
 
   try {
     await withTimeout(
-      updateDoc(activityRef, driveAttachPayload),
-      25000,
-      'Linking Google Drive photo to field activity'
+      updateDoc(activityRef, {
+        ...photoFields,
+        updatedAt: serverTimestamp(),
+      }),
+      20000,
+      'Linking Firebase Storage photo to field activity'
     );
-    const verifiedSnap = await withTimeout(
-      getDocFromServer(activityRef),
-      10000,
-      'Confirming photo link in Firestore'
-    );
-    const verifiedData = verifiedSnap.exists()
-      ? (verifiedSnap.data() as FieldActivity)
-      : null;
-    if (
-      !verifiedData ||
-      verifiedData.photoStorage !== 'google_drive' ||
-      !verifiedData.driveFileId ||
-      !verifiedData.driveWebViewLink
-    ) {
-      throw new Error(
-        'Firestore did not confirm the Google Drive photo link on this record.'
-      );
-    }
   } catch (error) {
-    const serverNote = driveResult.firestoreLinkError
-      ? ` (Server link: ${driveResult.firestoreLinkError})`
-      : '';
     try {
       handleFirestoreError(
         error,
@@ -1860,14 +1577,14 @@ export async function uploadFieldActivityWithPhoto(
       const baseMsg =
         wrappedErr instanceof Error
           ? wrappedErr.message
-          : 'Failed to link Google Drive photo in Firestore.';
+          : 'Failed to link Firebase Storage photo in Firestore.';
       throw new Error(
-        `Photo reached Google Drive, but linking to Field Activities failed: ${baseMsg}${serverNote}`
+        `Photo uploaded to Firebase Storage, but linking to Field Activities failed: ${baseMsg}`
       );
     }
   }
 
-  return { recordSaved: true, photoUploaded: true, driveFields };
+  return { recordSaved: true, photoUploaded: true, photoFields };
 }
 
 export async function refreshWorkerActivitiesFromServer(
@@ -1891,46 +1608,6 @@ export async function refreshWorkerActivitiesFromServer(
   );
   saveCachedWorkerActivities(workerId, list);
   return list;
-}
-
-export async function linkExistingDrivePhotoToActivity(
-  activity: FieldActivity,
-  driveFileId: string
-): Promise<NonNullable<FieldActivityUploadOutcome['driveFields']>> {
-  const cleanId = driveFileId.trim();
-  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(cleanId)) {
-    throw new Error('Please enter a valid Google Drive photo link or file ID.');
-  }
-  const employeeSegment =
-    activity.workerName && activity.employeeId
-      ? `${activity.workerName} (${activity.employeeId})`
-      : activity.workerName || 'Field Employee';
-  const safeFilePath = `OCA Fieldwork Photos/${employeeSegment}/${activity.id}.jpg`.slice(
-    0,
-    300
-  );
-  const driveFields: NonNullable<FieldActivityUploadOutcome['driveFields']> = {
-    hasPhoto: true,
-    photoStorage: 'google_drive',
-    driveFileId: cleanId,
-    driveFilePath: safeFilePath,
-    driveWebViewLink: `https://drive.google.com/file/d/${cleanId}/view`,
-    driveImageUrl: `https://drive.google.com/thumbnail?id=${cleanId}&sz=w1600`,
-  };
-  const path = `field_activities/${activity.id}`;
-  try {
-    await withTimeout(
-      updateDoc(doc(db, 'field_activities', activity.id), {
-        ...driveFields,
-        updatedAt: serverTimestamp(),
-      }),
-      20000,
-      'Linking Google Drive photo to field activity'
-    );
-    return driveFields;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
 }
 
 export async function fetchActivityPhotoById(
@@ -2095,13 +1772,13 @@ export async function adminUpdateActivityVerification(
 export async function adminDeleteActivity(
   activityId: string,
   photoId: string,
-  driveFileId?: string
+  firebaseStoragePath?: string
 ): Promise<void> {
   const path = `field_activities/${activityId}`;
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'field_activities', activityId));
-    if (photoId && photoId !== 'none' && !driveFileId) {
+    if (photoId && photoId !== 'none' && !firebaseStoragePath) {
       batch.delete(doc(db, 'activity_photos', photoId));
     }
     appendAuditLogToBatch(
@@ -2109,14 +1786,14 @@ export async function adminDeleteActivity(
       'activity_deleted',
       'field_activities',
       activityId,
-      driveFileId
-        ? `Deleted field activity ${activityId} (Google Drive photo ${driveFileId})`
+      firebaseStoragePath
+        ? `Deleted field activity ${activityId} (Firebase Storage photo ${firebaseStoragePath})`
         : `Deleted field activity ${activityId} and linked photo ${photoId}`
     );
     await batch.commit();
 
-    if (driveFileId) {
-      await deleteDriveFileIfAccessible(driveFileId);
+    if (firebaseStoragePath) {
+      await deleteFirebaseActivityPhoto(firebaseStoragePath);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
@@ -2268,6 +1945,7 @@ export async function adminDeleteWorker(
       });
     }
 
+    const storagePathsToDelete: string[] = [];
     if (options?.cascadeRecords) {
       const [actSnap, photoSnap, planSnap] = await Promise.all([
         getDocs(
@@ -2284,7 +1962,11 @@ export async function adminDeleteWorker(
       deletedActivities = actSnap.size;
       deletedPlans = planSnap.size;
 
-      actSnap.forEach((d) => refsToDelete.push(d.ref));
+      actSnap.forEach((d) => {
+        refsToDelete.push(d.ref);
+        const sp = (d.data() as Partial<FieldActivity>)?.firebaseStoragePath;
+        if (sp) storagePathsToDelete.push(sp);
+      });
       photoSnap.forEach((d) => refsToDelete.push(d.ref));
       planSnap.forEach((d) => refsToDelete.push(d.ref));
     }
@@ -2314,6 +1996,12 @@ export async function adminDeleteWorker(
         );
       }
       await batch.commit();
+    }
+
+    if (storagePathsToDelete.length > 0) {
+      await Promise.allSettled(
+        storagePathsToDelete.map((sp) => deleteFirebaseActivityPhoto(sp))
+      );
     }
 
     return { deletedActivities, deletedPlans };

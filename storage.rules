@@ -1,0 +1,109 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default-deny safety net
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function tokenEmail() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isPrimaryMainAccount() {
+      return isVerifiedUser() && tokenEmail() == 'ocagmesystem@gmail.com';
+    }
+
+    function hasAdminDoc() {
+      return isVerifiedUser() &&
+        firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid));
+    }
+
+    function adminDoc() {
+      return firestore.get(/databases/(default)/documents/admins/$(request.auth.uid)).data;
+    }
+
+    function isMainAdmin() {
+      return isVerifiedUser() && (
+        isPrimaryMainAccount() ||
+        (
+          hasAdminDoc() && (
+            !('role' in adminDoc()) ||
+            adminDoc().role == 'main'
+          )
+        )
+      );
+    }
+
+    function isOfficeAdmin() {
+      return isVerifiedUser() &&
+        hasAdminDoc() &&
+        'role' in adminDoc() &&
+        adminDoc().role == 'office_admin' &&
+        'assignedOffice' in adminDoc() &&
+        adminDoc().assignedOffice is string &&
+        adminDoc().assignedOffice.size() >= 2;
+    }
+
+    function isApprovedWorker() {
+      return isVerifiedUser() &&
+        firestore.exists(/databases/(default)/documents/workers/$(request.auth.uid)) &&
+        firestore.get(/databases/(default)/documents/workers/$(request.auth.uid)).data.status == 'approved';
+    }
+
+    function isOfficeAdminForWorker(workerId) {
+      return isOfficeAdmin() &&
+        firestore.exists(/databases/(default)/documents/workers/$(workerId)) &&
+        firestore.get(/databases/(default)/documents/workers/$(workerId)).data.department == adminDoc().assignedOffice;
+    }
+
+    function isMyLegacyWorkerId(workerId) {
+      return isVerifiedUser() &&
+        firestore.exists(/databases/(default)/documents/workers/$(request.auth.uid)) &&
+        'legacyUid' in firestore.get(/databases/(default)/documents/workers/$(request.auth.uid)).data &&
+        firestore.get(/databases/(default)/documents/workers/$(request.auth.uid)).data.legacyUid == workerId;
+    }
+
+    // Field activity geotagged photos stored at field_photos/{workerId}/{activityId}.jpg
+    match /field_photos/{workerId}/{fileName} {
+      allow get: if isVerifiedUser() && isValidId(workerId) && (
+        request.auth.uid == workerId ||
+        isMyLegacyWorkerId(workerId) ||
+        isMainAdmin() ||
+        isOfficeAdminForWorker(workerId)
+      );
+
+      allow list: if isMainAdmin();
+
+      allow create, update: if isVerifiedUser() &&
+        isValidId(workerId) &&
+        fileName.matches('^[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$') &&
+        request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 5 * 1024 * 1024 &&
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp)') &&
+        (
+          isMainAdmin() ||
+          (
+            request.auth.uid == workerId &&
+            (isOfficeAdmin() || isApprovedWorker())
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(workerId) && (
+        isMainAdmin() ||
+        isOfficeAdminForWorker(workerId)
+      );
+    }
+  }
+}

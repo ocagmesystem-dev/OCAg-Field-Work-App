@@ -8,7 +8,6 @@ import {
   Clock,
   Compass,
   Edit3,
-  FolderOpen,
   Loader2,
   MapPin,
   PlusCircle,
@@ -36,10 +35,7 @@ import {
   validatePhotoFile,
 } from '../../lib/cameraGps';
 import { formatPlanTimeRange } from '../../lib/dtrUtils';
-import { BOOTSTRAP_ADMIN_EMAIL } from '../../lib/firebase';
-import { GOOGLE_DRIVE_FOLDER_NAME } from '../../lib/googleDrive';
 import {
-  DriveStorageConfig,
   PendingFieldWorkPlan,
   QueuedFieldActivity,
   TRANSPORTATION_MODES,
@@ -51,8 +47,6 @@ interface FieldWorkFormModalProps {
   worker: WorkerProfile;
   isOnline: boolean;
   plans?: DisplayFieldWorkPlan[];
-  mainDriveConfig?: DriveStorageConfig | null;
-  centralDriveReady?: boolean;
   onClose: () => void;
   onSubmitActivity: (activity: QueuedFieldActivity) => Promise<void>;
   onUpdatePlan?: (
@@ -92,8 +86,6 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
   worker,
   isOnline,
   plans = [],
-  mainDriveConfig = null,
-  centralDriveReady = false,
   onClose,
   onSubmitActivity,
   onUpdatePlan,
@@ -1342,31 +1334,15 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
             )}
           </div>
 
-          {/* Main Account Google Drive Photo Storage Status */}
+          {/* Firebase Cloud Storage Status */}
           {isOnline && (
-            <div
-              className={`rounded-xl border p-3.5 text-xs space-y-1 ${
-                centralDriveReady
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                  : 'bg-amber-50 border-amber-200 text-amber-950'
-              }`}
-            >
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-950 space-y-1">
               <div className="font-semibold flex items-center gap-1.5">
-                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                {centralDriveReady
-                  ? `Central Main-Account Photo Storage Ready (${
-                      mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
-                    })`
-                  : 'Central Main-Account Photo Storage Pending Activation'}
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                Firebase Cloud Storage Ready
               </div>
               <p className="text-[11px] opacity-90">
-                {centralDriveReady
-                  ? `Photo uploads directly via the backend into ${
-                      mainDriveConfig?.ownerEmail || BOOTSTRAP_ADMIN_EMAIL
-                    }'s "${
-                      mainDriveConfig?.folderName || GOOGLE_DRIVE_FOLDER_NAME
-                    }" folder; only the link is stored in Firebase.`
-                  : `All photos store exclusively in ${BOOTSTRAP_ADMIN_EMAIL}'s Google Drive. Submit now to queue safely offline—your photo will auto-upload once the Main Admin activates central storage.`}
+                Your GPS-stamped photo uploads directly to Firebase Cloud Storage and links securely to this field activity record.
               </p>
             </div>
           )}

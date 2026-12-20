@@ -21,7 +21,6 @@ import {
   ExternalLink,
   Eye,
   FileSpreadsheet,
-  HardDrive,
   LogOut,
   MapPin,
   Printer,
@@ -61,14 +60,11 @@ import {
   deleteFieldWorkPlan,
   isPrimaryMainAccountEmail,
   signOutUser,
-  subscribeMainDriveStorageConfig,
   switchGoogleAccount,
 } from '../../lib/firebase';
-import { autoSyncPendingDriveLinks } from '../../lib/googleDrive';
 import {
   AdminRole,
   AdminUser,
-  DriveStorageConfig,
   FieldActivity,
   FieldWorkPlan,
   OfficeRecord,
@@ -85,7 +81,6 @@ import { FlaggedNotificationsBell } from '../shared/FlaggedNotificationsBell';
 import { PhotoInspectorModal } from '../shared/PhotoInspectorModal';
 import { PWAInstallButton } from '../shared/PWAInstallButton';
 import { MaasinPhotoMap } from './MaasinPhotoMap';
-import { MainDriveStoragePanel } from './MainDriveStoragePanel';
 import { OfficesManagementPanel } from './OfficesManagementPanel';
 import { ReportsAnalyticsPanel } from './ReportsAnalyticsPanel';
 
@@ -94,7 +89,6 @@ type AdminSection =
   | 'map'
   | 'workers'
   | 'offices'
-  | 'storage'
   | 'plan'
   | 'calendar';
 
@@ -121,9 +115,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [offices, setOffices] = useState<OfficeRecord[]>([]);
   const [activities, setActivities] = useState<FieldActivity[]>([]);
   const [plans, setPlans] = useState<FieldWorkPlan[]>([]);
-  const [driveStorageConfig, setDriveStorageConfig] =
-    useState<DriveStorageConfig | null>(null);
-  const [driveStorageLoaded, setDriveStorageLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Admin account selection & switching
@@ -166,8 +157,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [confirmDeleteActivityId, setConfirmDeleteActivityId] = useState<string | null>(null);
   const [deletingActivityId, setDeletingActivityId] = useState<string | null>(null);
   const [reportsError, setReportsError] = useState('');
-  const [syncingPendingLinks, setSyncingPendingLinks] = useState(false);
-  const [syncLinksNotice, setSyncLinksNotice] = useState('');
   const [listenerError, setListenerError] = useState('');
 
   // Photo inspector & map focus
@@ -190,23 +179,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (lockedOffice) {
       setFilterOffice(lockedOffice);
     }
-    if (!isPrimaryMainAccount && (section === 'offices' || section === 'storage')) {
+    if (!isPrimaryMainAccount && section === 'offices') {
       setSection('reports');
     }
   }, [lockedOffice, isPrimaryMainAccount, section]);
-
-  useEffect(() => {
-    const unsub = subscribeMainDriveStorageConfig(
-      (cfg) => {
-        setDriveStorageConfig(cfg);
-        setDriveStorageLoaded(true);
-      },
-      () => {
-        setDriveStorageLoaded(true);
-      }
-    );
-    return unsub;
-  }, []);
 
   // Real-time Firestore listeners (strictly office-scoped when Designated Office Admin)
   useEffect(() => {
@@ -889,7 +865,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     setReportsError('');
     setDeletingActivityId(act.id);
     try {
-      await adminDeleteActivity(act.id, act.photoId, act.driveFileId);
+      await adminDeleteActivity(act.id, act.photoId, act.firebaseStoragePath);
       setConfirmDeleteActivityId(null);
     } catch (err) {
       setReportsError(
@@ -916,65 +892,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     return '';
   };
 
-  const pendingDriveActivities = useMemo(
-    () =>
-      filteredActivities.filter(
-        (a) => a.photoStorage === 'pending_drive' && !a.driveWebViewLink
-      ),
-    [filteredActivities]
-  );
-
-  const handleAutoSyncPendingLinks = async () => {
-    if (syncingPendingLinks || pendingDriveActivities.length === 0) return;
-    setSyncingPendingLinks(true);
-    setReportsError('');
-    setSyncLinksNotice('');
-    try {
-      const ids = pendingDriveActivities.map((a) => a.id).slice(0, 25);
-      const result = await autoSyncPendingDriveLinks(ids);
-      if (result.synced.length > 0) {
-        const syncedMap = new Map(
-          result.synced.map((item) => [item.activityId, item.driveFields])
-        );
-        setActivities((prev) =>
-          prev.map((a) => {
-            const fields = syncedMap.get(a.id);
-            return fields ? { ...a, ...fields } : a;
-          })
-        );
-      }
-      if (result.failed.length > 0) {
-        setReportsError(
-          `Linked ${result.synced.length} photo(s); ${result.failed.length} failed to write to Firestore: ${result.failed[0].error}`
-        );
-      } else if (result.synced.length > 0) {
-        const remainingNote =
-          result.pending.length > 0
-            ? ` ${result.pending.length} still not found in Drive.`
-            : '';
-        setSyncLinksNotice(
-          `Successfully retrieved and linked ${result.synced.length} Google Drive photo${
-            result.synced.length === 1 ? '' : 's'
-          } into Firestore.${remainingNote}`
-        );
-      } else {
-        setSyncLinksNotice(
-          `Checked ${result.checked} pending record${
-            result.checked === 1 ? '' : 's'
-          } — none were found automatically via the Drive relay yet. Confirm your Apps Script handles action="find", or open the activity to paste its Drive link.`
-        );
-      }
-    } catch (err) {
-      setReportsError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to auto-sync pending Google Drive photo links.'
-      );
-    } finally {
-      setSyncingPendingLinks(false);
-    }
-  };
-
   const handleExportActivitiesCsv = () => {
     const headers = [
       'activity_id',
@@ -996,8 +913,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       'photo_id',
       'has_photo',
       'photo_storage',
-      'drive_file_path',
-      'drive_link',
+      'photo_path',
+      'photo_url',
       'verification_status',
       'admin_notes',
       'created_at_iso',
@@ -1025,9 +942,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         a.gpsSource,
         a.photoId,
         a.hasPhoto ? 'true' : 'false',
-        a.photoStorage || 'google_drive',
-        a.driveFilePath || '',
-        a.driveWebViewLink || '',
+        a.photoStorage || 'firebase_storage',
+        a.firebaseStoragePath || a.driveFilePath || '',
+        a.firebasePhotoUrl || a.driveWebViewLink || '',
         a.verificationStatus,
         a.adminNotes || '',
         formatTimestampIso(a.createdAt),
@@ -1181,28 +1098,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             )}
 
-            {isPrimaryMainAccount && (
-              <button
-                type="button"
-                onClick={() => setSection('storage')}
-                className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center justify-between gap-2.5 transition-colors whitespace-nowrap shrink-0 ${
-                  section === 'storage'
-                    ? 'bg-[#166B1A] text-white border border-[#F0B418]/60 shadow-xs'
-                    : 'text-emerald-100/85 hover:bg-[#145318] hover:text-white'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2.5">
-                  <HardDrive className={`w-4 h-4 ${section === 'storage' ? 'text-[#F0B418]' : ''}`} />
-                  Drive Storage
-                </span>
-                {driveStorageLoaded && !driveStorageConfig && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#F0B418] text-[#0F1F14] text-[10px] font-bold">
-                    Setup
-                  </span>
-                )}
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => setSection('plan')}
@@ -1278,11 +1173,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     ? 'Worker Registration & Access'
                     : section === 'offices'
                       ? 'Offices & Designated Admins'
-                      : section === 'storage'
-                        ? 'Main Account Google Drive Storage'
-                        : section === 'plan'
-                          ? 'Field Work Plan — Calendar of Activities'
-                          : 'Monthly Calendar & Field Work Activities'}
+                      : section === 'plan'
+                        ? 'Field Work Plan — Calendar of Activities'
+                        : 'Monthly Calendar & Field Work Activities'}
             </span>
           </div>
 
@@ -1334,32 +1227,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </button>
             </div>
           )}
-
-          {isPrimaryMainAccount &&
-            driveStorageLoaded &&
-            !driveStorageConfig &&
-            section !== 'storage' && (
-              <div className="no-print rounded-2xl border border-[#E9CA79] bg-[#FEF9E7] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5 text-xs text-[#784905]">
-                  <HardDrive className="w-4 h-4 text-[#925808] shrink-0 mt-0.5" />
-                  <div>
-                    <span className="font-bold">
-                      Set Up Main Account Google Drive Storage:
-                    </span>{' '}
-                    Initialize the central Google Drive folder under{' '}
-                    <span className="font-semibold">{BOOTSTRAP_ADMIN_EMAIL}</span> so
-                    all field photos upload there and only links are stored in Firebase.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSection('storage')}
-                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] whitespace-nowrap shrink-0"
-                >
-                  Configure Drive Folder
-                </button>
-              </div>
-            )}
 
           {/* Office Data Segregation Strip (Main Admin) or Locked Office Scope Banner (Designated Office Admin) */}
           {isMainAdmin ? (
@@ -1613,24 +1480,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </p>
                   </div>
                   <div className="no-print flex flex-wrap items-center gap-2 shrink-0">
-                    {pendingDriveActivities.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => void handleAutoSyncPendingLinks()}
-                        disabled={syncingPendingLinks}
-                        title="Search Google Drive for pending field photos and write their links into Firestore"
-                        className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-xs font-semibold text-[#784905] hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${
-                            syncingPendingLinks ? 'animate-spin' : ''
-                          }`}
-                        />
-                        {syncingPendingLinks
-                          ? 'Syncing Drive Links...'
-                          : `Auto-Sync Drive Links (${pendingDriveActivities.length})`}
-                      </button>
-                    )}
                     <button
                       type="button"
                       onClick={handleExportActivitiesCsv}
@@ -1651,19 +1500,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     </button>
                   </div>
                 </div>
-
-                {syncLinksNotice && (
-                  <div className="no-print mx-5 mt-4 rounded-xl border border-[#BBD9BC] bg-[#EFF7EF] px-3.5 py-2.5 text-xs text-[#145318] flex items-center justify-between gap-2">
-                    <span>{syncLinksNotice}</span>
-                    <button
-                      type="button"
-                      onClick={() => setSyncLinksNotice('')}
-                      className="font-semibold hover:underline shrink-0"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
 
                 {reportsError && (
                   <div className="no-print mx-5 mt-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 flex items-center justify-between gap-2">
@@ -1770,21 +1606,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                   <Eye className="w-3.5 h-3.5" />
                                   Photo & GPS
                                 </button>
-                                {act.driveWebViewLink ? (
+                                {act.firebasePhotoUrl || act.driveWebViewLink ? (
                                   <a
-                                    href={act.driveWebViewLink}
+                                    href={act.firebasePhotoUrl || act.driveWebViewLink}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#CBDAC7] bg-white text-[#145318] font-medium hover:bg-[#F5F9F2]"
-                                    title={act.driveFilePath || 'Open photo in Google Drive'}
+                                    title={
+                                      act.firebaseStoragePath ||
+                                      act.driveFilePath ||
+                                      'Open stored photo'
+                                    }
                                   >
                                     <ExternalLink className="w-3.5 h-3.5" />
-                                    Drive
+                                    Photo
                                   </a>
-                                ) : act.photoStorage === 'pending_drive' ? (
+                                ) : act.photoStorage === 'pending_firebase' ||
+                                  act.photoStorage === 'pending_drive' ? (
                                   <span
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-[#784905] font-medium"
-                                    title="Activity recorded in Firestore; photo is pending upload to the employee's Google Drive folder."
+                                    title="Activity recorded in Firestore; photo is queued for upload to Firebase Cloud Storage."
                                   >
                                     Photo Pending
                                   </span>
@@ -1807,16 +1648,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                       disabled={deletingActivityId === act.id}
                                       onClick={() => handleConfirmDeleteActivity(act)}
                                       title={
-                                        act.driveFileId
-                                          ? 'Delete activity record and remove linked photo from Google Drive if accessible'
+                                        act.firebaseStoragePath
+                                          ? 'Delete activity record and remove stored photo from Firebase Storage'
                                           : 'Delete activity record and linked photo'
                                       }
                                       className="px-2 py-1 rounded-lg bg-red-600 text-white text-[11px] font-semibold hover:bg-red-700 disabled:opacity-50"
                                     >
                                       {deletingActivityId === act.id
                                         ? 'Deleting...'
-                                        : act.driveFileId
-                                          ? 'Delete Record & Drive'
+                                        : act.firebaseStoragePath
+                                          ? 'Delete Record & Photo'
                                           : 'Confirm Delete'}
                                     </button>
                                     <button
@@ -2410,16 +2251,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 setFilterOffice(officeName);
                 setSection('reports');
               }}
-            />
-          )}
-
-          {/* SECTION 3C: MAIN ACCOUNT GOOGLE DRIVE STORAGE (PRIMARY MAIN ACCOUNT ONLY) */}
-          {isPrimaryMainAccount && section === 'storage' && (
-            <MainDriveStoragePanel
-              adminEmail={adminEmail}
-              config={driveStorageConfig}
-              workers={workers}
-              totalActivitiesCount={activities.length}
             />
           )}
 
