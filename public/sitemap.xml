@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://ais-pre-onin2vek5anya5757oteau-475372531379.asia-southeast1.run.app/</loc>
+    <loc>https://ocag-field-work-app.vercel.app/</loc>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://ais-pre-onin2vek5anya5757oteau-475372531379.asia-southeast1.run.app/privacy</loc>
+    <loc>https://ocag-field-work-app.vercel.app/privacy</loc>
     <changefreq>monthly</changefreq>
     <priority>0.5</priority>
   </url>
   <url>
-    <loc>https://ais-pre-onin2vek5anya5757oteau-475372531379.asia-southeast1.run.app/terms</loc>
+    <loc>https://ocag-field-work-app.vercel.app/terms</loc>
     <changefreq>monthly</changefreq>
     <priority>0.5</priority>
   </url>
