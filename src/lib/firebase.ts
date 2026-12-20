@@ -1292,6 +1292,43 @@ export interface FieldActivityUploadOutcome {
   };
 }
 
+/**
+ * After a phone comes back online, the cached Firebase ID token can be expired or carry stale
+ * claims (e.g. email_verified), and Firestore may attach it to the first write before a refresh.
+ * Force a token refresh and re-enable the Firestore network before any queued write.
+ */
+async function ensureFreshAuthForWrite(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  try {
+    await withTimeout(user.getIdToken(true), 8000, 'Auth token refresh');
+  } catch {
+    // Keep going; the write will surface a clear error if the token is truly unusable
+  }
+  try {
+    await setFirestoreNetworkEnabled(true);
+  } catch {
+    // Ignore network toggle errors
+  }
+}
+
+async function readWorkerProfileAuthoritative(uid: string): Promise<WorkerProfile | null> {
+  const ref = doc(db, 'workers', uid);
+  try {
+    const snap = await withTimeout(getDocFromServer(ref), 7000, 'Worker profile server lookup');
+    if (snap.exists()) return snap.data() as WorkerProfile;
+    return null;
+  } catch {
+    try {
+      const snap = await withTimeout(getDoc(ref), 5000, 'Worker profile lookup');
+      return snap.exists() ? (snap.data() as WorkerProfile) : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity,
   preloadedDriveConfig?: DriveStorageConfig | null,
@@ -1304,21 +1341,12 @@ export async function uploadFieldActivityWithPhoto(
   const liveUid = liveUser.uid;
   const activityRef = doc(db, 'field_activities', activity.id);
 
-  // Fetch live worker profile from Firestore so workerName, employeeId, and department
-  // match firestore.rules identityMatches() verbatim (avoiding stale mobile cache or trim drift).
-  let liveWorker: WorkerProfile | null = null;
-  try {
-    const workerSnap = await withTimeout(
-      getDoc(doc(db, 'workers', liveUid)),
-      7000,
-      'Worker profile lookup'
-    );
-    if (workerSnap.exists()) {
-      liveWorker = workerSnap.data() as WorkerProfile;
-    }
-  } catch {
-    // Fall back to passed activity fields if offline/transient error
-  }
+  // Refresh the auth token first (fixes stale token / stale email_verified claim after reconnect),
+  // then fetch the worker profile from the SERVER so workerName, employeeId, and department
+  // match firestore.rules identityMatches() verbatim (a cached profile can be outdated after
+  // an admin approves the account or changes the office).
+  await ensureFreshAuthForWrite();
+  let liveWorker: WorkerProfile | null = await readWorkerProfileAuthoritative(liveUid);
 
   const effectiveWorkerName = (
     liveWorker?.fullName && liveWorker.fullName.length >= 2
@@ -1466,11 +1494,43 @@ export async function uploadFieldActivityWithPhoto(
     }
 
     try {
-      await withTimeout(
-        setDoc(activityRef, pendingPayload),
-        12000,
-        'Saving field activity record'
-      );
+      try {
+        await withTimeout(
+          setDoc(activityRef, pendingPayload),
+          12000,
+          'Saving field activity record'
+        );
+      } catch (firstErr) {
+        const firstCode =
+          typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr
+            ? String((firstErr as { code?: unknown }).code || '').toLowerCase()
+            : '';
+        const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+        const wasDenied =
+          firstCode.includes('permission-denied') ||
+          firstMsg.includes('missing or insufficient permissions');
+        if (!wasDenied) throw firstErr;
+        // One automatic retry: force-refresh the token (fresh claims) and re-read the worker
+        // profile from the server, then rebuild the identity fields the rules compare against.
+        console.warn('field_activities create denied; retrying with fresh token + server profile');
+        await ensureFreshAuthForWrite();
+        const retryWorker = await readWorkerProfileAuthoritative(liveUid);
+        if (retryWorker) {
+          liveWorker = retryWorker;
+          pendingPayload.workerName = retryWorker.fullName.slice(0, 100);
+          pendingPayload.employeeId = retryWorker.employeeId.slice(0, 40);
+          if (retryWorker.department && retryWorker.department.length >= 2) {
+            pendingPayload.department = retryWorker.department.slice(0, 80);
+          } else {
+            delete pendingPayload.department;
+          }
+        }
+        await withTimeout(
+          setDoc(activityRef, pendingPayload),
+          12000,
+          'Saving field activity record (retry)'
+        );
+      }
       // Confirm the document is genuinely committed on the Firestore server (not only local cache)
       // before allowing any Google Drive upload to run.
       const verifySnap = await withTimeout(
@@ -1509,6 +1569,25 @@ export async function uploadFieldActivityWithPhoto(
           if (liveWorker.department && liveWorker.department.length < 2) {
             diagParts.push('department invalid');
           }
+        }
+        try {
+          const tokenResult = await liveUser.getIdTokenResult(false);
+          if (tokenResult.claims.email_verified !== true) {
+            diagParts.push('sign-in token says email_verified=false (sign out and sign in again)');
+          }
+        } catch {
+          diagParts.push('could not read sign-in token');
+        }
+        if (liveWorker) {
+          const sentDept = String(pendingPayload.department ?? '');
+          if (sentDept && sentDept !== liveWorker.department) {
+            diagParts.push('office on record does not match your profile');
+          }
+        }
+        if (diagParts.length === 0) {
+          diagParts.push(
+            'rules rejected the record fields; see browser console "Firestore Error" for details'
+          );
         }
         if (diagParts.length > 0) {
           throw new Error(
