@@ -128,6 +128,10 @@ async function uploadWithTimeout(
   ]);
 }
 
+// Safe even if vite.config.ts was not updated (never throws a ReferenceError).
+const APP_BUILD_LABEL: string =
+  typeof __APP_BUILD__ !== 'undefined' ? __APP_BUILD__ : 'unstamped';
+
 export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   uid,
   email,
@@ -1462,7 +1466,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         automatically upload when connected to the internet.
                       </p>
                       <p className="text-[10px] text-slate-400 mt-1">
-                        App build: {__APP_BUILD__}
+                        App build: {APP_BUILD_LABEL}
                       </p>
                     </div>
                       <button
