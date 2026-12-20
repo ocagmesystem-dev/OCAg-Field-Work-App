@@ -79,9 +79,6 @@ function createFirebaseConfigPlugin(mode: string): Plugin {
 
 export default defineConfig(({ mode }) => {
   return {
-    define: {
-      __APP_BUILD__: JSON.stringify(new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC'),
-    },
     plugins: [
       createFirebaseConfigPlugin(mode),
       react(),
