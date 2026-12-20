@@ -1329,6 +1329,68 @@ async function readWorkerProfileAuthoritative(uid: string): Promise<WorkerProfil
   }
 }
 
+/** Local mirror of firestore.rules isValidFieldActivity(); returns the clauses that fail. */
+function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
+  const bad: string[] = [];
+  const allowed = new Set([
+    'id','workerId','workerName','employeeId','department','barangay','activityType','description',
+    'activityDate','timeLogged','latitude','longitude','gpsAccuracy','gpsSource','photoId','hasPhoto',
+    'photoStorage','driveFolderId','driveFileId','driveFilePath','driveWebViewLink','driveImageUrl',
+    'transportationMode','transportationRate','mealAllowance','verificationStatus','adminNotes',
+    'createdAt','updatedAt',
+  ]);
+  const required = [
+    'id','workerId','workerName','employeeId','barangay','activityType','description','activityDate',
+    'timeLogged','latitude','longitude','gpsAccuracy','gpsSource','photoId','hasPhoto','photoStorage',
+    'verificationStatus','adminNotes','createdAt','updatedAt',
+  ];
+  for (const k of required) if (!(k in d)) bad.push(`missing field ${k}`);
+  for (const k of Object.keys(d)) if (!allowed.has(k)) bad.push(`unexpected field ${k}`);
+  const str = (k: string, min: number, max: number) => {
+    const v = d[k];
+    if (typeof v !== 'string' || v.length < min || v.length > max) {
+      bad.push(`${k} invalid (${typeof v === 'string' ? `length ${v.length}` : typeof v})`);
+    }
+  };
+  const num = (k: string, min: number, max: number) => {
+    const v = d[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
+      bad.push(`${k} invalid (${String(v)})`);
+    }
+  };
+  const idRe = /^[a-zA-Z0-9_\-]+$/;
+  for (const k of ['id', 'workerId', 'photoId']) {
+    const v = d[k];
+    if (typeof v !== 'string' || v.length < 1 || v.length > 128 || !idRe.test(v)) {
+      bad.push(`${k} is not a valid id (${String(v)})`);
+    }
+  }
+  str('workerName', 2, 100);
+  str('employeeId', 2, 40);
+  if ('department' in d) str('department', 2, 80);
+  str('barangay', 2, 60);
+  str('activityType', 2, 60);
+  str('description', 1, 1000);
+  if (typeof d.activityDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.activityDate)) {
+    bad.push(`activityDate invalid (${String(d.activityDate)})`);
+  }
+  if (typeof d.timeLogged !== 'string' || !/^\d{2}:\d{2}$/.test(d.timeLogged)) {
+    bad.push(`timeLogged invalid (${String(d.timeLogged)})`);
+  }
+  num('latitude', -90, 90);
+  num('longitude', -180, 180);
+  num('gpsAccuracy', 0, 50000);
+  if (d.gpsSource !== 'gps' && d.gpsSource !== 'approximate') bad.push(`gpsSource invalid (${String(d.gpsSource)})`);
+  if (d.hasPhoto !== false) bad.push('hasPhoto must be false');
+  if (d.photoStorage !== 'pending_drive') bad.push('photoStorage must be pending_drive');
+  if ('transportationMode' in d) str('transportationMode', 2, 60);
+  if ('transportationRate' in d) num('transportationRate', 0, 50000);
+  if ('mealAllowance' in d) num('mealAllowance', 0, 50000);
+  if (d.verificationStatus !== 'submitted') bad.push('verificationStatus must be submitted');
+  if (d.adminNotes !== '') bad.push('adminNotes must be empty');
+  return bad;
+}
+
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity,
   preloadedDriveConfig?: DriveStorageConfig | null,
@@ -1584,11 +1646,45 @@ export async function uploadFieldActivityWithPhoto(
             diagParts.push('office on record does not match your profile');
           }
         }
-        if (diagParts.length === 0) {
-          diagParts.push(
-            'rules rejected the record fields; see browser console "Firestore Error" for details'
-          );
+        // Local mirror of the rules' field validation
+        const violations = findFieldActivityRuleViolations(pendingPayload);
+        if (violations.length > 0) {
+          diagParts.push(`record fields: ${violations.slice(0, 4).join(', ')}`);
         }
+        // Compare identity values the rules check against the server worker profile
+        let serverWorkerNote = 'worker: not readable';
+        try {
+          const ws = await withTimeout(
+            getDocFromServer(doc(db, 'workers', liveUid)),
+            6000,
+            'Worker re-check'
+          );
+          if (ws.exists()) {
+            const w = ws.data() as WorkerProfile;
+            serverWorkerNote =
+              `worker status=${w.status}, ` +
+              `name=${pendingPayload.workerName === w.fullName ? 'match' : 'MISMATCH'}, ` +
+              `empId=${pendingPayload.employeeId === w.employeeId ? 'match' : 'MISMATCH'}, ` +
+              `dept=${(pendingPayload.department ?? '') === w.department ? 'match' : 'MISMATCH'}`;
+          } else {
+            serverWorkerNote = `worker doc workers/${liveUid} not found on server`;
+          }
+        } catch (wErr) {
+          const c = (wErr as { code?: string })?.code || (wErr as Error)?.message || 'error';
+          serverWorkerNote = `worker re-check failed (${c})`;
+        }
+        // Does the activity doc already exist on the server? (then create is evaluated as update)
+        let existsNote = 'activity doc: unknown';
+        try {
+          const as = await withTimeout(getDocFromServer(activityRef), 6000, 'Activity re-check');
+          existsNote = as.exists() ? 'activity doc ALREADY EXISTS on server' : 'activity doc does not exist yet';
+        } catch (aErr) {
+          const c = (aErr as { code?: string })?.code || 'error';
+          existsNote = `activity doc read ${c}`;
+        }
+        diagParts.push(serverWorkerNote);
+        diagParts.push(existsNote);
+        diagParts.push(`raw=${errCode || errMsg.slice(0, 60)}`);
         if (diagParts.length > 0) {
           throw new Error(
             `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
