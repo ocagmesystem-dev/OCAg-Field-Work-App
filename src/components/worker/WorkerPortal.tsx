@@ -1461,6 +1461,9 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                         Field logs captured offline are safely stored on your device and
                         automatically upload when connected to the internet.
                       </p>
+                      <p className="text-[10px] text-slate-400 mt-1">
+                        App build: {__APP_BUILD__}
+                      </p>
                     </div>
                       <button
                         type="button"
@@ -1593,16 +1596,34 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                               {item.latitude.toFixed(5)}, {item.longitude.toFixed(5)}
                             </div>
                             {savedPendingDrive ? (
-                              <div className="text-xs text-[#145318] mt-1">
-                                Your record is saved in Firestore. Only the photo is waiting for
-                                central Google Drive storage
-                                {backendDriveStatus.ready
-                                  ? '.'
-                                  : ` (${
-                                      backendDriveStatus.error ||
-                                      'Drive backend not connected yet'
-                                    }).`}
-                              </div>
+                              <>
+                                <div className="text-xs text-[#145318] mt-1">
+                                  Your record is saved in Firestore. Only the photo is waiting for
+                                  central Google Drive storage.
+                                </div>
+                                {(() => {
+                                  const driveReason = item.lastError
+                                    ? item.lastError
+                                    : !mainDriveConfig?.folderId
+                                      ? 'No central Drive folder is linked yet. The Main Admin must link it in Admin Portal → Main Drive Storage.'
+                                      : !backendDriveStatus.ready
+                                        ? backendDriveStatus.error ||
+                                          'The Drive upload relay is not connected on the server.'
+                                        : '';
+                                  return driveReason ? (
+                                    <div className="text-xs text-red-700 mt-1">
+                                      Photo upload problem
+                                      {item.lastError && item.lastErrorAtIso
+                                        ? ` (${new Date(item.lastErrorAtIso).toLocaleTimeString([], {
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })})`
+                                        : ''}
+                                      : {driveReason}
+                                    </div>
+                                  ) : null;
+                                })()}
+                              </>
                             ) : (
                               item.lastError && (
                                 <div className="text-xs text-red-700 mt-1">
