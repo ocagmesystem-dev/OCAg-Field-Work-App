@@ -683,14 +683,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               lowerMsg.includes('offline') ||
               lowerMsg.includes('unavailable') ||
               lowerMsg.includes('did not return a valid file id') ||
-              lowerMsg.includes('upload relay') ||
-              lowerMsg.includes('permission') ||
-              lowerMsg.includes('awaiting approval') ||
-              lowerMsg.includes('denied') ||
-              lowerMsg.includes('not uploaded to google drive')
+              lowerMsg.includes('upload relay')
             ) {
+              // Connection-level problem: stop and retry the whole queue later.
               break;
             }
+            // Any other error (e.g. a rejected record) only affects this item;
+            // continue so the remaining queued activities still sync.
           }
         }
       }
