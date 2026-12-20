@@ -678,8 +678,12 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
       ...(resolvedTransportMode.length >= 2
         ? { transportationMode: resolvedTransportMode }
         : {}),
-      transportationRate: Math.round(parsedTransportRate * 100) / 100,
-      mealAllowance: Math.round(parsedMealAllowance * 100) / 100,
+      ...(parsedTransportRate > 0
+        ? { transportationRate: Math.round(parsedTransportRate * 100) / 100 }
+        : {}),
+      ...(parsedMealAllowance > 0
+        ? { mealAllowance: Math.round(parsedMealAllowance * 100) / 100 }
+        : {}),
     };
 
     setSubmitting(true);

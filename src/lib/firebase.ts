@@ -1562,10 +1562,10 @@ export async function uploadFieldActivityWithPhoto(
     if (cleanTransportMode && cleanTransportMode.length >= 2) {
       pendingPayload.transportationMode = cleanTransportMode;
     }
-    if (cleanTransportRate !== undefined) {
+    if (cleanTransportRate !== undefined && cleanTransportRate > 0) {
       pendingPayload.transportationRate = cleanTransportRate;
     }
-    if (cleanMealAllowance !== undefined) {
+    if (cleanMealAllowance !== undefined && cleanMealAllowance > 0) {
       pendingPayload.mealAllowance = cleanMealAllowance;
     }
 
@@ -1693,8 +1693,21 @@ export async function uploadFieldActivityWithPhoto(
           const c = (aErr as { code?: string })?.code || 'error';
           existsNote = `activity doc read ${c}`;
         }
+        const sentKeys = Object.keys(pendingPayload).sort().join(',');
+        diagParts.push(`keys=[${sentKeys}]`);
         diagParts.push(serverWorkerNote);
         diagParts.push(existsNote);
+        if (
+          liveUser.emailVerified &&
+          liveWorker?.status === 'approved' &&
+          violations.length === 0 &&
+          (existsNote === 'activity doc does not exist yet' ||
+            existsNote === 'activity doc read permission-denied')
+        ) {
+          diagParts.push(
+            `live rules on ${FIRESTORE_DATABASE_ID} may be outdated or unpublished, or App Check is enforced — check Firebase Console`
+          );
+        }
         diagParts.push(`raw=${errCode || errMsg.slice(0, 60)}`);
         diagParts.push(
           `writing to project=${firebaseConfig.projectId}, database=${FIRESTORE_DATABASE_ID}`
