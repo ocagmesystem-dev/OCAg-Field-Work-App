@@ -98,6 +98,8 @@ export default defineConfig(({ mode }) => {
           orientation: 'portrait',
           start_url: '/',
           scope: '/',
+          lang: 'en-PH',
+          categories: ['productivity', 'business'],
           icons: [
             {
               src: '/pwa-192x192.png',
