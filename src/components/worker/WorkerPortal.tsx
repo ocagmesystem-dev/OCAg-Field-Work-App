@@ -1551,10 +1551,30 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                               {item.activityDate} {item.timeLogged} · GPS:{' '}
                               {item.latitude.toFixed(5)}, {item.longitude.toFixed(5)}
                             </div>
-                            {item.lastError && (
-                              <div className="text-xs text-red-700 mt-1">
-                                Last sync error: {item.lastError}
+                            {savedPendingDrive ? (
+                              <div className="text-xs text-[#145318] mt-1">
+                                Your record is saved in Firestore. Only the photo is waiting for
+                                central Google Drive storage
+                                {backendDriveStatus.ready
+                                  ? '.'
+                                  : ` (${
+                                      backendDriveStatus.error ||
+                                      'Drive backend not connected yet'
+                                    }).`}
                               </div>
+                            ) : (
+                              item.lastError && (
+                                <div className="text-xs text-red-700 mt-1">
+                                  Last sync error
+                                  {item.lastErrorAtIso
+                                    ? ` (${new Date(item.lastErrorAtIso).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })})`
+                                    : ''}
+                                  : {item.lastError}
+                                </div>
+                              )
                             )}
                           </div>
                           <button
