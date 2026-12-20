@@ -70,13 +70,6 @@ if (import.meta.env.DEV) {
   registerSW({ immediate: true });
 }
 
-// Ask the browser to keep offline data (queued photos/records) from being evicted.
-if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
-  navigator.storage.persisted().then((already) => {
-    if (!already) void navigator.storage.persist().catch(() => {});
-  }).catch(() => {});
-}
-
 const requiredFirebaseVars: Array<[keyof typeof firebaseConfig, string]> = [
   ['projectId', 'VITE_FIREBASE_PROJECT_ID'],
   ['appId', 'VITE_FIREBASE_APP_ID'],

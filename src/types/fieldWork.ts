@@ -128,7 +128,6 @@ export interface QueuedFieldActivity {
   transportationRate?: number;
   mealAllowance?: number;
   lastError?: string;
-  lastErrorAtIso?: string;
 }
 
 export interface FieldWorkDayEntry {

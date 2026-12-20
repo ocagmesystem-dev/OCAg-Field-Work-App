@@ -5,4 +5,4 @@ Allow: /terms
 Disallow: /admin
 Disallow: /api/
 
-Sitemap: https://ocag-field-work-app.vercel.app/sitemap.xml
+Sitemap: https://ais-pre-onin2vek5anya5757oteau-475372531379.asia-southeast1.run.app/sitemap.xml

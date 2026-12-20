@@ -1,79 +1,14 @@
 rules_version = '2';
-
-// =============================================================================
-// OCA Field Work App - Firestore Security Rules (v2, hardened + refactored)
-//
-// Roles
-//   * Primary Main Account : ocagmesystem@gmail.com (verified email)
-//   * Main Admin           : Primary account OR admins/{uid} with role 'main' (or no role)
-//   * Office Admin         : admins/{uid} with role 'office_admin' + assignedOffice
-//   * Approved Worker      : workers/{uid}.status == 'approved'
-//
-// Principles
-//   * Default deny; every write is schema-validated (exact key sets, types, sizes).
-//   * Timestamps must be server time (request.time).
-//   * Workers can only touch their own records and only the allowed fields.
-//   * Office Admins are confined to their own office.
-//   * Photo binaries are never stored in Firestore (Google Drive links only).
-// =============================================================================
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // Safety net. (Rules from different match blocks are OR-ed, so this never
-    // grants anything; it documents the default-deny posture.)
+    // Global default-deny safety net
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // -------------------------------------------------------------------------
-    // Path helpers
-    // -------------------------------------------------------------------------
-    function workerPath(uid) {
-      return /databases/$(database)/documents/workers/$(uid);
-    }
-
-    function adminPath(uid) {
-      return /databases/$(database)/documents/admins/$(uid);
-    }
-
-    function officePath(officeId) {
-      return /databases/$(database)/documents/offices/$(officeId);
-    }
-
-    function activityPath(activityId) {
-      return /databases/$(database)/documents/field_activities/$(activityId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Generic validation helpers
-    // -------------------------------------------------------------------------
+    // Core primitives
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 &&
-        id.matches('^[a-zA-Z0-9_\\-]+$');
-    }
-
-    function validStr(v, minLen, maxLen) {
-      return v is string && v.size() >= minLen && v.size() <= maxLen;
-    }
-
-    function validNum(v, minVal, maxVal) {
-      return v is number && v >= minVal && v <= maxVal;
-    }
-
-    function optStr(data, key, minLen, maxLen) {
-      return !(key in data) || validStr(data[key], minLen, maxLen);
-    }
-
-    function optNum(data, key, minVal, maxVal) {
-      return !(key in data) || validNum(data[key], minVal, maxVal);
-    }
-
-    function isDateString(v) {
-      return v is string && v.size() == 10 && v.matches('^\\d{4}-\\d{2}-\\d{2}$');
-    }
-
-    function isTimeString(v) {
-      return v is string && v.size() == 5 && v.matches('^\\d{2}:\\d{2}$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
     function incoming() {
@@ -84,9 +19,6 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // -------------------------------------------------------------------------
-    // Identity / role helpers
-    // -------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
     }
@@ -95,22 +27,20 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    function tokenEmail() {
-      return ('email' in request.auth.token && request.auth.token.email is string)
-        ? request.auth.token.email.lower()
-        : '';
-    }
-
     function hasAdminDoc() {
-      return isVerifiedUser() && exists(adminPath(request.auth.uid));
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
     function adminDoc() {
-      return get(adminPath(request.auth.uid)).data;
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
     }
 
     function isPrimaryMainAccount() {
-      return isVerifiedUser() && tokenEmail() == 'ocagmesystem@gmail.com';
+      return isVerifiedUser() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'ocagmesystem@gmail.com';
     }
 
     function isMainAdmin() {
@@ -143,45 +73,36 @@ service cloud.firestore {
       return isMainAdmin() || isOfficeAdmin();
     }
 
-    function hasWorkerDoc() {
-      return exists(workerPath(request.auth.uid));
+    function isApprovedWorker() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/workers/$(request.auth.uid)).data.status == 'approved';
     }
 
     function myWorker() {
-      return get(workerPath(request.auth.uid)).data;
-    }
-
-    function isApprovedWorker() {
-      return isVerifiedUser() &&
-        hasWorkerDoc() &&
-        myWorker().status == 'approved';
+      return get(/databases/$(database)/documents/workers/$(request.auth.uid)).data;
     }
 
     function isMyLegacyWorkerId(wid) {
       return isVerifiedUser() &&
-        hasWorkerDoc() &&
+        exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
         'legacyUid' in myWorker() &&
         myWorker().legacyUid == wid;
     }
 
-    // The submitted name / employee id / office must match the signed-in worker's
-    // profile, so a worker cannot file records under someone else's identity.
     function identityMatches(data) {
       return isMainAdmin() || (
-        hasWorkerDoc() &&
+        exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
         data.workerName == myWorker().fullName &&
         data.employeeId == myWorker().employeeId &&
         (!('department' in data) || data.department == myWorker().department)
       ) || (
         isOfficeAdmin() &&
-        !hasWorkerDoc() &&
+        !exists(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
         (!('department' in data) || data.department == myAdminOffice())
       );
     }
 
-    // -------------------------------------------------------------------------
-    // Field activity photo-state helpers
-    // -------------------------------------------------------------------------
     function activityHasPendingDrivePhoto(data) {
       return data.hasPhoto == false &&
         'photoStorage' in data &&
@@ -202,53 +123,21 @@ service cloud.firestore {
     }
 
     function photoBelongsToOffice(data, office) {
-      return exists(activityPath(data.activityId)) &&
-        get(activityPath(data.activityId)).data.department == office;
+      return exists(/databases/$(database)/documents/field_activities/$(data.activityId)) &&
+        get(/databases/$(database)/documents/field_activities/$(data.activityId)).data.department == office;
     }
 
-    // Fields that may change when a Google Drive photo link is attached.
-    function driveLinkKeys() {
-      return [
-        'hasPhoto', 'photoStorage', 'driveFolderId',
-        'driveFileId', 'driveFilePath', 'driveWebViewLink',
-        'driveImageUrl', 'updatedAt'
-      ];
-    }
-
-    function activityNotYetLinkedToDrive() {
-      return (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
-        (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '');
-    }
-
-    // Fields that may change on a field work plan edit.
-    function planEditKeys() {
-      return [
-        'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
-        'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
-      ];
-    }
-
-    // Fields an admin may change on a worker profile.
-    function workerAdminEditKeys() {
-      return [
-        'status', 'designation', 'department', 'assignedZone',
-        'employeeId', 'fullName', 'contactNumber', 'profilePhotoData', 'updatedAt'
-      ];
-    }
-
-    // -------------------------------------------------------------------------
-    // Schema validators
-    // -------------------------------------------------------------------------
+    // Validation helpers
     function isValidAdmin(data, adminId) {
       return data.keys().hasAll(['uid', 'email', 'name', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'email', 'name', 'role', 'assignedOffice', 'officeId', 'createdAt']) &&
         data.uid is string && data.uid == adminId && isValidId(data.uid) &&
-        validStr(data.email, 3, 150) &&
-        validStr(data.name, 1, 100) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         (!('role' in data) || data.role in ['main', 'office_admin']) &&
-        optStr(data, 'assignedOffice', 2, 80) &&
+        (!('assignedOffice' in data) || (data.assignedOffice is string && data.assignedOffice.size() >= 2 && data.assignedOffice.size() <= 80)) &&
         (!('officeId' in data) || (data.officeId is string && isValidId(data.officeId))) &&
-        (!('role' in data) || data.role != 'office_admin' || 'assignedOffice' in data) &&
+        (!('role' in data) || data.role != 'office_admin' || ('assignedOffice' in data && data.assignedOffice is string && data.assignedOffice.size() >= 2)) &&
         data.createdAt is timestamp;
     }
 
@@ -256,11 +145,11 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'name', 'adminEmail', 'adminName', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['id', 'name', 'description', 'adminUid', 'adminEmail', 'adminName', 'createdAt', 'updatedAt']) &&
         data.id is string && data.id == officeId && isValidId(data.id) &&
-        validStr(data.name, 2, 80) &&
-        optStr(data, 'description', 0, 200) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 200)) &&
         (!('adminUid' in data) || (data.adminUid is string && data.adminUid.size() <= 128 && (data.adminUid == '' || isValidId(data.adminUid)))) &&
-        validStr(data.adminEmail, 0, 150) && (data.adminEmail == '' || data.adminEmail.size() >= 3) &&
-        validStr(data.adminName, 0, 100) &&
+        data.adminEmail is string && data.adminEmail.size() <= 150 && (data.adminEmail == '' || data.adminEmail.size() >= 3) &&
+        data.adminName is string && data.adminName.size() <= 100 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -277,13 +166,13 @@ service cloud.firestore {
           'profilePhotoData', 'legacyUid', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == workerId && isValidId(data.uid) &&
-        validStr(data.email, 3, 150) &&
-        validStr(data.fullName, 2, 100) &&
-        validStr(data.employeeId, 2, 40) &&
-        validStr(data.designation, 2, 80) &&
-        validStr(data.department, 2, 80) &&
-        validStr(data.contactNumber, 7, 25) &&
-        validStr(data.assignedZone, 2, 250) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+        data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 40 &&
+        data.designation is string && data.designation.size() >= 2 && data.designation.size() <= 80 &&
+        data.department is string && data.department.size() >= 2 && data.department.size() <= 80 &&
+        data.contactNumber is string && data.contactNumber.size() >= 7 && data.contactNumber.size() <= 25 &&
+        data.assignedZone is string && data.assignedZone.size() >= 2 && data.assignedZone.size() <= 250 &&
         data.status in ['pending', 'approved', 'suspended'] &&
         (!('profilePhotoData' in data) || (
           data.profilePhotoData is string &&
@@ -306,14 +195,14 @@ service cloud.firestore {
           'sharingMode', 'updatedByUid', 'updatedByEmail', 'updatedAt'
         ]) &&
         data.id is string && data.id == 'drive_storage' &&
-        validStr(data.ownerEmail, 3, 150) &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 150 &&
         data.folderId is string && isValidId(data.folderId) &&
-        validStr(data.folderName, 1, 150) &&
-        validStr(data.folderUrl, 20, 500) &&
+        data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 150 &&
+        data.folderUrl is string && data.folderUrl.size() >= 20 && data.folderUrl.size() <= 500 &&
         data.folderUrl.matches('^https://drive\\.google\\.com/drive/folders/.*') &&
         data.sharingMode in ['anyone_writer', 'approved_workers'] &&
         data.updatedByUid is string && isValidId(data.updatedByUid) &&
-        validStr(data.updatedByEmail, 3, 150) &&
+        data.updatedByEmail is string && data.updatedByEmail.size() >= 3 && data.updatedByEmail.size() <= 150 &&
         data.updatedAt is timestamp;
     }
 
@@ -336,34 +225,55 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == activityId && isValidId(data.id) &&
         data.workerId is string && isValidId(data.workerId) &&
-        validStr(data.workerName, 2, 100) &&
-        validStr(data.employeeId, 2, 40) &&
-        optStr(data, 'department', 2, 80) &&
-        validStr(data.barangay, 2, 60) &&
-        validStr(data.activityType, 2, 60) &&
-        validStr(data.description, 1, 1000) &&
-        isDateString(data.activityDate) &&
-        isTimeString(data.timeLogged) &&
-        validNum(data.latitude, -90, 90) &&
-        validNum(data.longitude, -180, 180) &&
-        validNum(data.gpsAccuracy, 0, 50000) &&
+        data.workerName is string && data.workerName.size() >= 2 && data.workerName.size() <= 100 &&
+        data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 40 &&
+        (!('department' in data) || (data.department is string && data.department.size() >= 2 && data.department.size() <= 80)) &&
+        data.barangay is string && data.barangay.size() >= 2 && data.barangay.size() <= 60 &&
+        data.activityType is string && data.activityType.size() >= 2 && data.activityType.size() <= 60 &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 1000 &&
+        data.activityDate is string && data.activityDate.size() == 10 && data.activityDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.timeLogged is string && data.timeLogged.size() == 5 && data.timeLogged.matches('^\\d{2}:\\d{2}$') &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        data.gpsAccuracy is number && data.gpsAccuracy >= 0 && data.gpsAccuracy <= 50000 &&
         data.gpsSource in ['gps', 'approximate'] &&
         data.photoId is string && isValidId(data.photoId) &&
         data.hasPhoto is bool &&
         data.photoStorage in ['pending_drive', 'google_drive'] &&
         (!('driveFolderId' in data) || (data.driveFolderId is string && isValidId(data.driveFolderId))) &&
         (!('driveFileId' in data) || (data.driveFileId is string && isValidId(data.driveFileId))) &&
-        optStr(data, 'driveFilePath', 2, 300) &&
-        (!('driveWebViewLink' in data) || (validStr(data.driveWebViewLink, 15, 500) && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
-        (!('driveImageUrl' in data) || (validStr(data.driveImageUrl, 15, 500) && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
-        optStr(data, 'transportationMode', 2, 60) &&
-        optNum(data, 'transportationRate', 0, 50000) &&
-        optNum(data, 'mealAllowance', 0, 50000) &&
+        (!('driveFilePath' in data) || (data.driveFilePath is string && data.driveFilePath.size() >= 2 && data.driveFilePath.size() <= 300)) &&
+        (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 15 && data.driveWebViewLink.size() <= 500 && data.driveWebViewLink.matches('^https://drive\\.google\\.com/.*'))) &&
+        (!('driveImageUrl' in data) || (data.driveImageUrl is string && data.driveImageUrl.size() >= 15 && data.driveImageUrl.size() <= 500 && data.driveImageUrl.matches('^https://(drive\\.google\\.com|lh3\\.googleusercontent\\.com)/.*'))) &&
+        (!('transportationMode' in data) || (data.transportationMode is string && data.transportationMode.size() >= 2 && data.transportationMode.size() <= 60)) &&
+        (!('transportationRate' in data) || (data.transportationRate is number && data.transportationRate >= 0 && data.transportationRate <= 50000)) &&
+        (!('mealAllowance' in data) || (data.mealAllowance is number && data.mealAllowance >= 0 && data.mealAllowance <= 50000)) &&
         (activityHasPendingDrivePhoto(data) || activityHasDriveLink(data)) &&
         data.verificationStatus in ['submitted', 'verified', 'flagged'] &&
-        validStr(data.adminNotes, 0, 500) &&
+        data.adminNotes is string && data.adminNotes.size() <= 500 &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidActivityPhoto(data, photoId) {
+      return data.keys().hasAll([
+          'id', 'activityId', 'workerId', 'barangay',
+          'latitude', 'longitude', 'capturedAtIso', 'imageData', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'activityId', 'workerId', 'barangay',
+          'latitude', 'longitude', 'capturedAtIso', 'imageData', 'createdAt'
+        ]) &&
+        data.id is string && data.id == photoId && isValidId(data.id) &&
+        data.activityId is string && isValidId(data.activityId) &&
+        data.workerId is string && isValidId(data.workerId) &&
+        data.barangay is string && data.barangay.size() >= 2 && data.barangay.size() <= 60 &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        data.capturedAtIso is string && data.capturedAtIso.size() >= 10 && data.capturedAtIso.size() <= 40 &&
+        data.imageData is string && data.imageData.size() >= 30 && data.imageData.size() <= 300000 &&
+        data.imageData.matches('^data:image/jpeg;base64,.*') &&
+        data.createdAt is timestamp;
     }
 
     function isValidFieldWorkPlan(data, planId) {
@@ -380,17 +290,17 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == planId && isValidId(data.id) &&
         data.workerId is string && isValidId(data.workerId) &&
-        validStr(data.workerName, 2, 100) &&
-        validStr(data.employeeId, 2, 40) &&
-        optStr(data, 'department', 2, 80) &&
-        isDateString(data.planDate) &&
-        isTimeString(data.planTime) &&
-        (!('planTimeOut' in data) || isTimeString(data.planTimeOut)) &&
-        validStr(data.activity, 2, 300) &&
-        validStr(data.location, 2, 150) &&
-        optStr(data, 'transportationMode', 2, 60) &&
-        optNum(data, 'transportationRate', 0, 50000) &&
-        optNum(data, 'mealAllowance', 0, 50000) &&
+        data.workerName is string && data.workerName.size() >= 2 && data.workerName.size() <= 100 &&
+        data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 40 &&
+        (!('department' in data) || (data.department is string && data.department.size() >= 2 && data.department.size() <= 80)) &&
+        data.planDate is string && data.planDate.size() == 10 && data.planDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.planTime is string && data.planTime.size() == 5 && data.planTime.matches('^\\d{2}:\\d{2}$') &&
+        (!('planTimeOut' in data) || (data.planTimeOut is string && data.planTimeOut.size() == 5 && data.planTimeOut.matches('^\\d{2}:\\d{2}$'))) &&
+        data.activity is string && data.activity.size() >= 2 && data.activity.size() <= 300 &&
+        data.location is string && data.location.size() >= 2 && data.location.size() <= 150 &&
+        (!('transportationMode' in data) || (data.transportationMode is string && data.transportationMode.size() >= 2 && data.transportationMode.size() <= 60)) &&
+        (!('transportationRate' in data) || (data.transportationRate is number && data.transportationRate >= 0 && data.transportationRate <= 50000)) &&
+        (!('mealAllowance' in data) || (data.mealAllowance is number && data.mealAllowance >= 0 && data.mealAllowance <= 50000)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -406,143 +316,27 @@ service cloud.firestore {
         ]) &&
         data.id is string && data.id == logId && isValidId(data.id) &&
         data.actorUid is string && isValidId(data.actorUid) &&
-        validStr(data.actorEmail, 3, 150) &&
-        validStr(data.action, 2, 60) &&
-        validStr(data.targetCollection, 2, 60) &&
+        data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 150 &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 60 &&
+        data.targetCollection is string && data.targetCollection.size() >= 2 && data.targetCollection.size() <= 60 &&
         data.targetId is string && isValidId(data.targetId) &&
-        validStr(data.summary, 2, 400) &&
+        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400 &&
         data.createdAt is timestamp;
     }
 
-    // =========================================================================
-    // FIELD ACTIVITIES  -  submission flow
-    //   1. CREATE  : worker submits -> record saved in Firestore (photo 'pending_drive')
-    //   2. (app)   : photo uploaded to the central Google Drive folder
-    //   3. UPDATE  : Drive link written back to the record ('google_drive')
-    // Office Admins only see / manage records of their own office.
-    // =========================================================================
-    match /field_activities/{activityId} {
-      allow get: if isSignedIn() && isValidId(activityId) && (
-        isMainAdmin() ||
-        (resource != null && existing().workerId == request.auth.uid) ||
-        (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
-        (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
-      );
-
-      allow list: if (isSignedIn() && existing().workerId == request.auth.uid) ||
-        isMainAdmin() ||
-        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        isMyLegacyWorkerId(existing().workerId);
-
-      // STEP 1 - RECORD FIRST: every submitted field activity from an approved worker
-      // (or admin) whose name, employee ID and office match their profile is stored immediately, with the photo marked
-      // 'pending_drive'. The record never waits for Google Drive.
-      allow create: if isVerifiedUser() && isValidId(activityId) &&
-        isValidFieldActivity(incoming(), activityId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          isMainAdmin() ||
-          (
-            incoming().workerId == request.auth.uid &&
-            incoming().verificationStatus == 'submitted' &&
-            incoming().adminNotes == '' &&
-            activityHasPendingDrivePhoto(incoming()) &&
-            (isOfficeAdmin() || isApprovedWorker()) &&
-            identityMatches(incoming())
-          )
-        );
-
-      allow update: if isVerifiedUser() && isValidId(activityId) &&
-        isValidFieldActivity(incoming(), activityId) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          // Main Admin: review / reassign
-          (
-            isMainAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'workerId', 'verificationStatus', 'adminNotes', 'department', 'updatedAt'
-            ])
-          ) ||
-          // Main Admin: attach Google Drive photo link
-          (
-            isMainAdmin() &&
-            activityNotYetLinkedToDrive() &&
-            incoming().photoStorage == 'google_drive' &&
-            activityHasDriveLink(incoming()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(driveLinkKeys())
-          ) ||
-          // Office Admin: verify / flag activities of their own office
-          (
-            isOfficeAdmin() &&
-            incoming().workerId == existing().workerId &&
-            existing().department == myAdminOffice() &&
-            incoming().department == existing().department &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'verificationStatus', 'adminNotes', 'updatedAt'
-            ])
-          ) ||
-          // STEP 3 - owner / Office Admin attaches the Google Drive photo link after upload
-          (
-            (isOfficeAdmin() || isApprovedWorker()) &&
-            incoming().workerId == existing().workerId &&
-            (
-              existing().workerId == request.auth.uid ||
-              isMyLegacyWorkerId(existing().workerId) ||
-              (isOfficeAdmin() && existing().department == myAdminOffice() && incoming().department == existing().department)
-            ) &&
-            activityNotYetLinkedToDrive() &&
-            incoming().photoStorage == 'google_drive' &&
-            activityHasDriveLink(incoming()) &&
-            incoming().verificationStatus == existing().verificationStatus &&
-            incoming().adminNotes == existing().adminNotes &&
-            incoming().diff(existing()).affectedKeys().hasOnly(driveLinkKeys())
-          ) ||
-          // Owner: edit description while still 'submitted'
-          (
-            isApprovedWorker() &&
-            incoming().workerId == existing().workerId &&
-            existing().workerId == request.auth.uid &&
-            existing().verificationStatus == 'submitted' &&
-            incoming().verificationStatus == existing().verificationStatus &&
-            incoming().adminNotes == existing().adminNotes &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['description', 'updatedAt'])
-          ) ||
-          // Legacy profile re-link: move records to the new uid
-          (
-            isMyLegacyWorkerId(existing().workerId) &&
-            incoming().workerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['workerId', 'updatedAt'])
-          )
-        );
-
-      allow delete: if isValidId(activityId) && (
-        isMainAdmin() ||
-        (isOfficeAdmin() && existing().department == myAdminOffice())
-      );
-    }
-
-    // =========================================================================
     // Connection test document
-    // =========================================================================
     match /test/connection {
       allow get: if isSignedIn();
     }
 
-    // =========================================================================
-    // App settings: central Google Drive photo folder (Primary Main Account writes)
-    // =========================================================================
+    // App Settings (Main Account Google Drive central photo folder configuration)
     match /app_settings/{settingId} {
       allow get: if isSignedIn() && isValidId(settingId) && settingId == 'drive_storage';
       allow list: if false;
-
       allow create: if isPrimaryMainAccount() && isValidId(settingId) &&
         isValidDriveStorageConfig(incoming(), settingId) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-
       allow update: if isPrimaryMainAccount() && isValidId(settingId) &&
         isValidDriveStorageConfig(incoming(), settingId) &&
         incoming().id == existing().id &&
@@ -552,23 +346,19 @@ service cloud.firestore {
           'ownerEmail', 'folderId', 'folderName', 'folderUrl',
           'sharingMode', 'updatedByUid', 'updatedByEmail', 'updatedAt'
         ]);
-
       allow delete: if false;
     }
 
-    // =========================================================================
-    // Offices (Primary Main Account manages; designated admin may claim their office)
-    // =========================================================================
+    // Offices collection (Primary Main Account configures Offices and Designated Office Admins)
     match /offices/{officeId} {
       allow get: if isSignedIn() && isValidId(officeId) && (
         isMainAdmin() ||
         (resource != null && isOfficeAdmin() && existing().name == myAdminOffice()) ||
-        (resource != null && isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == tokenEmail())
+        (resource != null && isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower())
       );
-
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().name == myAdminOffice()) ||
-        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == tokenEmail());
+        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower());
 
       allow create: if isPrimaryMainAccount() && isValidId(officeId) &&
         isValidOffice(incoming(), officeId) &&
@@ -584,7 +374,7 @@ service cloud.firestore {
           isPrimaryMainAccount() ||
           (
             existing().adminEmail != '' &&
-            existing().adminEmail == tokenEmail() &&
+            existing().adminEmail == request.auth.token.email.lower() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['adminUid', 'updatedAt']) &&
             incoming().adminUid == request.auth.uid
           )
@@ -593,13 +383,9 @@ service cloud.firestore {
       allow delete: if isPrimaryMainAccount() && isValidId(officeId);
     }
 
-    // =========================================================================
-    // Admins (ONLY the Primary Main Account can list, grant, change or revoke)
-    // =========================================================================
+    // Admins collection (ONLY Primary Main Account ocagmesystem@gmail.com can list, grant, update, or revoke admins)
     match /admins/{adminId} {
-      allow get: if isSignedIn() && isValidId(adminId) &&
-        (adminId == request.auth.uid || isPrimaryMainAccount());
-
+      allow get: if isSignedIn() && isValidId(adminId) && (adminId == request.auth.uid || isPrimaryMainAccount());
       allow list: if isPrimaryMainAccount();
 
       allow create: if isVerifiedUser() && isValidId(adminId) &&
@@ -612,10 +398,10 @@ service cloud.firestore {
             incoming().role == 'office_admin' &&
             'officeId' in incoming() &&
             isValidId(incoming().officeId) &&
-            incoming().email.lower() == tokenEmail() &&
-            exists(officePath(incoming().officeId)) &&
-            get(officePath(incoming().officeId)).data.adminEmail == tokenEmail() &&
-            get(officePath(incoming().officeId)).data.name == incoming().assignedOffice
+            incoming().email.lower() == request.auth.token.email.lower() &&
+            exists(/databases/$(database)/documents/offices/$(incoming().officeId)) &&
+            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.adminEmail == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.name == incoming().assignedOffice
           )
         );
 
@@ -633,55 +419,48 @@ service cloud.firestore {
         existing().email.lower() != 'ocagmesystem@gmail.com';
     }
 
-    // =========================================================================
-    // Workers (PII visible only to the owner, their Office Admin, or Main Admin)
-    // =========================================================================
+    // Workers collection (PII isolated to owner, their Office Admin, or Main Admin)
     match /workers/{workerId} {
       allow get: if isSignedIn() && isValidId(workerId) && (
         workerId == request.auth.uid ||
         isMainAdmin() ||
         (resource != null && isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (resource != null && isVerifiedUser() && existing().email.lower() == tokenEmail())
+        (resource != null && isVerifiedUser() && existing().email.lower() == request.auth.token.email.lower())
       );
-
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
         (isSignedIn() && existing().uid == request.auth.uid) ||
-        (isVerifiedUser() && existing().email == tokenEmail());
+        (isVerifiedUser() && existing().email == request.auth.token.email.lower());
 
       allow create: if isVerifiedUser() && isValidId(workerId) &&
         isValidWorker(incoming(), workerId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          // 1) Self-registration: always starts as pending, no office yet
           (
             incoming().uid == request.auth.uid &&
             incoming().status == 'pending' &&
             incoming().department == 'Pending Office Assignment' &&
             !('legacyUid' in incoming())
           ) ||
-          // 2) Re-link an imported/legacy profile that has the same verified email
           (
             incoming().uid == request.auth.uid &&
-            incoming().email.lower() == tokenEmail() &&
+            incoming().email.lower() == request.auth.token.email.lower() &&
             'legacyUid' in incoming() &&
             isValidId(incoming().legacyUid) &&
             incoming().legacyUid != request.auth.uid &&
-            exists(workerPath(incoming().legacyUid)) &&
-            get(workerPath(incoming().legacyUid)).data.email.lower() == tokenEmail() &&
-            incoming().status == get(workerPath(incoming().legacyUid)).data.status &&
-            incoming().department == get(workerPath(incoming().legacyUid)).data.department &&
-            incoming().employeeId == get(workerPath(incoming().legacyUid)).data.employeeId
+            exists(/databases/$(database)/documents/workers/$(incoming().legacyUid)) &&
+            get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.email.lower() == request.auth.token.email.lower() &&
+            incoming().status == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.status &&
+            incoming().department == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.department &&
+            incoming().employeeId == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.employeeId
           ) ||
-          // 3) Office Admin creating their own worker profile inside their office
           (
             isOfficeAdmin() &&
             incoming().uid == request.auth.uid &&
             incoming().status == 'approved' &&
             incoming().department == myAdminOffice()
           ) ||
-          // 4) Main Admin
           isMainAdmin()
         );
 
@@ -694,16 +473,21 @@ service cloud.firestore {
         (
           (
             isMainAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(workerAdminEditKeys())
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'designation', 'department', 'assignedZone',
+              'employeeId', 'fullName', 'contactNumber', 'profilePhotoData', 'updatedAt'
+            ])
           ) ||
           (
             isOfficeAdmin() &&
             existing().department == myAdminOffice() &&
             incoming().department == myAdminOffice() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(workerAdminEditKeys())
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'designation', 'department', 'assignedZone',
+              'employeeId', 'fullName', 'contactNumber', 'profilePhotoData', 'updatedAt'
+            ])
           ) ||
           (
-            // Owner: cannot change status, employee id or office
             workerId == request.auth.uid &&
             existing().status in ['pending', 'approved'] &&
             incoming().status == existing().status &&
@@ -738,24 +522,128 @@ service cloud.firestore {
         (
           isMainAdmin() &&
           existing().email.lower() != 'ocagmesystem@gmail.com' &&
-          !exists(adminPath(workerId))
+          !exists(/databases/$(database)/documents/admins/$(workerId))
         ) ||
         (
-          // Legacy cleanup: delete an old profile after re-linking to the new uid
           isVerifiedUser() &&
           workerId != request.auth.uid &&
-          existing().email.lower() == tokenEmail() &&
-          existsAfter(workerPath(request.auth.uid)) &&
-          getAfter(workerPath(request.auth.uid)).data.email.lower() == tokenEmail()
+          existing().email.lower() == request.auth.token.email.lower() &&
+          existsAfter(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
+          getAfter(/databases/$(database)/documents/workers/$(request.auth.uid)).data.email.lower() == request.auth.token.email.lower()
         )
       );
     }
 
-    // =========================================================================
-    // Deprecated activity photos. Binaries are never stored in Firebase; all
-    // photos live in the Main Account's Google Drive and only links are stored.
-    // Read + delete only, no new writes.
-    // =========================================================================
+    // Field Activities collection (office-scoped for Designated Office Admins)
+    match /field_activities/{activityId} {
+      allow get: if isSignedIn() && isValidId(activityId) && (
+        isMainAdmin() ||
+        (resource != null && existing().workerId == request.auth.uid) ||
+        (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
+        (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
+      );
+      allow list: if (isSignedIn() && existing().workerId == request.auth.uid) ||
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice()) ||
+        isMyLegacyWorkerId(existing().workerId);
+
+      allow create: if isVerifiedUser() && isValidId(activityId) &&
+        isValidFieldActivity(incoming(), activityId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (activityHasPendingDrivePhoto(incoming()) || activityHasDriveLink(incoming())) &&
+        (
+          isMainAdmin() ||
+          (
+            incoming().workerId == request.auth.uid &&
+            incoming().verificationStatus == 'submitted' &&
+            incoming().adminNotes == '' &&
+            (isOfficeAdmin() || isApprovedWorker()) &&
+            identityMatches(incoming())
+          )
+        );
+
+      allow update: if isVerifiedUser() && isValidId(activityId) &&
+        isValidFieldActivity(incoming(), activityId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isMainAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'workerId', 'verificationStatus', 'adminNotes', 'department', 'updatedAt'
+            ])
+          ) ||
+          (
+            isMainAdmin() &&
+            (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
+            (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '') &&
+            incoming().photoStorage == 'google_drive' &&
+            activityHasDriveLink(incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasPhoto', 'photoStorage', 'driveFolderId',
+              'driveFileId', 'driveFilePath', 'driveWebViewLink',
+              'driveImageUrl', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOfficeAdmin() &&
+            incoming().workerId == existing().workerId &&
+            existing().department == myAdminOffice() &&
+            incoming().department == existing().department &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'verificationStatus', 'adminNotes', 'updatedAt'
+            ])
+          ) ||
+          (
+            (isOfficeAdmin() || isApprovedWorker()) &&
+            incoming().workerId == existing().workerId &&
+            (
+              existing().workerId == request.auth.uid ||
+              isMyLegacyWorkerId(existing().workerId) ||
+              (isOfficeAdmin() && existing().department == myAdminOffice() && incoming().department == existing().department)
+            ) &&
+            (!('photoStorage' in existing()) || existing().photoStorage == 'pending_drive') &&
+            (!('driveFileId' in existing()) || existing().driveFileId == null || existing().driveFileId == '') &&
+            incoming().photoStorage == 'google_drive' &&
+            activityHasDriveLink(incoming()) &&
+            incoming().verificationStatus == existing().verificationStatus &&
+            incoming().adminNotes == existing().adminNotes &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'hasPhoto', 'photoStorage', 'driveFolderId',
+              'driveFileId', 'driveFilePath', 'driveWebViewLink',
+              'driveImageUrl', 'updatedAt'
+            ])
+          ) ||
+          (
+            isApprovedWorker() &&
+            incoming().workerId == existing().workerId &&
+            existing().workerId == request.auth.uid &&
+            existing().verificationStatus == 'submitted' &&
+            incoming().verificationStatus == existing().verificationStatus &&
+            incoming().adminNotes == existing().adminNotes &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'updatedAt'
+            ])
+          ) ||
+          (
+            isMyLegacyWorkerId(existing().workerId) &&
+            incoming().workerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'workerId', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if (
+        isMainAdmin() ||
+        (isOfficeAdmin() && existing().department == myAdminOffice())
+      ) && isValidId(activityId);
+    }
+
+    // Deprecated Activity Photos collection — photo binaries are NEVER stored in Firebase;
+    // all photos live exclusively in the Main Account's Google Drive and only links are stored in Firestore.
     match /activity_photos/{photoId} {
       allow get: if isSignedIn() && isValidId(photoId) && (
         isMainAdmin() ||
@@ -765,15 +653,13 @@ service cloud.firestore {
       allow list: if isMainAdmin();
       allow create: if false;
       allow update: if false;
-      allow delete: if isValidId(photoId) && (
+      allow delete: if (
         isMainAdmin() ||
         (isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
-      );
+      ) && isValidId(photoId);
     }
 
-    // =========================================================================
-    // Field work plans (scheduled activities, office-scoped for Office Admins)
-    // =========================================================================
+    // Field Work Plans collection (scheduled activities, office-scoped for Office Admins)
     match /field_work_plans/{planId} {
       allow get: if isSignedIn() && isValidId(planId) && (
         isMainAdmin() ||
@@ -781,7 +667,6 @@ service cloud.firestore {
         (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
         (resource != null && isOfficeAdmin() && existing().department == myAdminOffice())
       );
-
       allow list: if (isSignedIn() && existing().workerId == request.auth.uid) ||
         isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
@@ -791,10 +676,7 @@ service cloud.firestore {
         isValidFieldWorkPlan(incoming(), planId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (
-          isMainAdmin() ||
-          (incoming().workerId == request.auth.uid && (isOfficeAdmin() || isApprovedWorker()))
-        ) &&
+        (isMainAdmin() || (incoming().workerId == request.auth.uid && (isOfficeAdmin() || isApprovedWorker()))) &&
         identityMatches(incoming());
 
       allow update: if isVerifiedUser() && isValidId(planId) &&
@@ -815,18 +697,26 @@ service cloud.firestore {
             incoming().workerId == existing().workerId &&
             existing().department == myAdminOffice() &&
             incoming().department == existing().department &&
-            incoming().diff(existing()).affectedKeys().hasOnly(planEditKeys())
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
+              'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
+            ])
           ) ||
           (
             isApprovedWorker() &&
             incoming().workerId == existing().workerId &&
             existing().workerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(planEditKeys())
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'planDate', 'planTime', 'planTimeOut', 'activity', 'location',
+              'transportationMode', 'transportationRate', 'mealAllowance', 'updatedAt'
+            ])
           ) ||
           (
             isMyLegacyWorkerId(existing().workerId) &&
             incoming().workerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['workerId', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'workerId', 'updatedAt'
+            ])
           )
         );
 
@@ -837,18 +727,14 @@ service cloud.firestore {
       );
     }
 
-    // =========================================================================
-    // Immutable admin audit logs (admins append, only Main Admin reads)
-    // =========================================================================
+    // Immutable Admin Audit Logs (Main Admin reads, all admins append; Main Admin may import historical logs)
     match /audit_logs/{logId} {
       allow get: if isMainAdmin() && isValidId(logId);
       allow list: if isMainAdmin();
-
       allow create: if isAdmin() && isValidId(logId) &&
         isValidAuditLog(incoming(), logId) &&
         incoming().createdAt == request.time &&
         (isMainAdmin() || incoming().actorUid == request.auth.uid);
-
       allow update: if false;
       allow delete: if false;
     }
