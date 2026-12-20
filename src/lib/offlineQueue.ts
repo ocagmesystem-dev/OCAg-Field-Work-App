@@ -84,5 +84,9 @@ export async function updateQueuedActivityError(id: string, lastError: string): 
   const items = await getQueuedActivities();
   const target = items.find((i) => i.id === id);
   if (!target) return;
-  await enqueueOfflineActivity({ ...target, lastError });
+  await enqueueOfflineActivity({
+    ...target,
+    lastError,
+    lastErrorAtIso: lastError ? new Date().toISOString() : undefined,
+  });
 }

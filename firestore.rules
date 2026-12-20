@@ -36,11 +36,14 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
     }
 
+    function tokenEmail() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
     function isPrimaryMainAccount() {
-      return isVerifiedUser() &&
-        'email' in request.auth.token &&
-        request.auth.token.email is string &&
-        request.auth.token.email.lower() == 'ocagmesystem@gmail.com';
+      return isVerifiedUser() && tokenEmail() == 'ocagmesystem@gmail.com';
     }
 
     function isMainAdmin() {
@@ -354,11 +357,11 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(officeId) && (
         isMainAdmin() ||
         (resource != null && isOfficeAdmin() && existing().name == myAdminOffice()) ||
-        (resource != null && isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower())
+        (resource != null && isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == tokenEmail())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().name == myAdminOffice()) ||
-        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == request.auth.token.email.lower());
+        (isVerifiedUser() && existing().adminEmail != '' && existing().adminEmail == tokenEmail());
 
       allow create: if isPrimaryMainAccount() && isValidId(officeId) &&
         isValidOffice(incoming(), officeId) &&
@@ -374,7 +377,7 @@ service cloud.firestore {
           isPrimaryMainAccount() ||
           (
             existing().adminEmail != '' &&
-            existing().adminEmail == request.auth.token.email.lower() &&
+            existing().adminEmail == tokenEmail() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['adminUid', 'updatedAt']) &&
             incoming().adminUid == request.auth.uid
           )
@@ -398,9 +401,9 @@ service cloud.firestore {
             incoming().role == 'office_admin' &&
             'officeId' in incoming() &&
             isValidId(incoming().officeId) &&
-            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().email.lower() == tokenEmail() &&
             exists(/databases/$(database)/documents/offices/$(incoming().officeId)) &&
-            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.adminEmail == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.adminEmail == tokenEmail() &&
             get(/databases/$(database)/documents/offices/$(incoming().officeId)).data.name == incoming().assignedOffice
           )
         );
@@ -425,12 +428,12 @@ service cloud.firestore {
         workerId == request.auth.uid ||
         isMainAdmin() ||
         (resource != null && isOfficeAdmin() && existing().department == myAdminOffice()) ||
-        (resource != null && isVerifiedUser() && existing().email.lower() == request.auth.token.email.lower())
+        (resource != null && isVerifiedUser() && existing().email.lower() == tokenEmail())
       );
       allow list: if isMainAdmin() ||
         (isOfficeAdmin() && existing().department == myAdminOffice()) ||
         (isSignedIn() && existing().uid == request.auth.uid) ||
-        (isVerifiedUser() && existing().email == request.auth.token.email.lower());
+        (isVerifiedUser() && existing().email == tokenEmail());
 
       allow create: if isVerifiedUser() && isValidId(workerId) &&
         isValidWorker(incoming(), workerId) &&
@@ -445,12 +448,12 @@ service cloud.firestore {
           ) ||
           (
             incoming().uid == request.auth.uid &&
-            incoming().email.lower() == request.auth.token.email.lower() &&
+            incoming().email.lower() == tokenEmail() &&
             'legacyUid' in incoming() &&
             isValidId(incoming().legacyUid) &&
             incoming().legacyUid != request.auth.uid &&
             exists(/databases/$(database)/documents/workers/$(incoming().legacyUid)) &&
-            get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.email.lower() == request.auth.token.email.lower() &&
+            get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.email.lower() == tokenEmail() &&
             incoming().status == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.status &&
             incoming().department == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.department &&
             incoming().employeeId == get(/databases/$(database)/documents/workers/$(incoming().legacyUid)).data.employeeId
@@ -527,9 +530,9 @@ service cloud.firestore {
         (
           isVerifiedUser() &&
           workerId != request.auth.uid &&
-          existing().email.lower() == request.auth.token.email.lower() &&
+          existing().email.lower() == tokenEmail() &&
           existsAfter(/databases/$(database)/documents/workers/$(request.auth.uid)) &&
-          getAfter(/databases/$(database)/documents/workers/$(request.auth.uid)).data.email.lower() == request.auth.token.email.lower()
+          getAfter(/databases/$(database)/documents/workers/$(request.auth.uid)).data.email.lower() == tokenEmail()
         )
       );
     }

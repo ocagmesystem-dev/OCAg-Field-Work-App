@@ -1292,6 +1292,121 @@ export interface FieldActivityUploadOutcome {
   };
 }
 
+async function ensureFreshAuthForWrite(force = false): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  try {
+    let stale = force;
+    if (!stale) {
+      const tr = await withTimeout(
+        user.getIdTokenResult(false),
+        5000,
+        'Auth token check'
+      );
+      stale = Date.now() - Date.parse(tr.issuedAtTime) > 40 * 60 * 1000;
+    }
+    if (stale) {
+      await withTimeout(user.getIdToken(true), 8000, 'Auth token refresh');
+    }
+  } catch {
+    // Proceed; Firestore will surface a clear error if the token is unusable
+  }
+  try {
+    await setFirestoreNetworkEnabled(true);
+  } catch {
+    // Ignore network toggle errors
+  }
+}
+
+async function readWorkerProfileAuthoritative(
+  uid: string
+): Promise<WorkerProfile | null> {
+  const ref = doc(db, 'workers', uid);
+  try {
+    const snap = await withTimeout(
+      getDocFromServer(ref),
+      7000,
+      'Worker profile server lookup'
+    );
+    return snap.exists() ? (snap.data() as WorkerProfile) : null;
+  } catch {
+    try {
+      const snap = await withTimeout(getDoc(ref), 5000, 'Worker profile lookup');
+      return snap.exists() ? (snap.data() as WorkerProfile) : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
+function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
+  const bad: string[] = [];
+  const allowed = new Set([
+    'id', 'workerId', 'workerName', 'employeeId', 'department', 'barangay',
+    'activityType', 'description', 'activityDate', 'timeLogged',
+    'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
+    'photoId', 'hasPhoto', 'photoStorage', 'driveFolderId',
+    'driveFileId', 'driveFilePath', 'driveWebViewLink', 'driveImageUrl',
+    'transportationMode', 'transportationRate', 'mealAllowance',
+    'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt',
+  ]);
+  const required = [
+    'id', 'workerId', 'workerName', 'employeeId', 'barangay',
+    'activityType', 'description', 'activityDate', 'timeLogged',
+    'latitude', 'longitude', 'gpsAccuracy', 'gpsSource',
+    'photoId', 'hasPhoto', 'photoStorage',
+    'verificationStatus', 'adminNotes', 'createdAt', 'updatedAt',
+  ];
+  for (const k of required) if (!(k in d)) bad.push(`missing field ${k}`);
+  for (const k of Object.keys(d)) if (!allowed.has(k)) bad.push(`unexpected field ${k}`);
+  const str = (k: string, min: number, max: number) => {
+    const v = d[k];
+    if (typeof v !== 'string' || v.length < min || v.length > max) {
+      bad.push(`${k} invalid (${typeof v === 'string' ? `length ${v.length}` : typeof v})`);
+    }
+  };
+  const num = (k: string, min: number, max: number) => {
+    const v = d[k];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) {
+      bad.push(`${k} invalid (${String(v)})`);
+    }
+  };
+  const idRe = /^[a-zA-Z0-9_-]+$/;
+  for (const k of ['id', 'workerId', 'photoId']) {
+    const v = d[k];
+    if (typeof v !== 'string' || v.length < 1 || v.length > 128 || !idRe.test(v)) {
+      bad.push(`${k} is not a valid id (${String(v)})`);
+    }
+  }
+  str('workerName', 2, 100);
+  str('employeeId', 2, 40);
+  if ('department' in d) str('department', 2, 80);
+  str('barangay', 2, 60);
+  str('activityType', 2, 60);
+  str('description', 1, 1000);
+  if (typeof d.activityDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.activityDate)) {
+    bad.push(`activityDate invalid (${String(d.activityDate)})`);
+  }
+  if (typeof d.timeLogged !== 'string' || !/^\d{2}:\d{2}$/.test(d.timeLogged)) {
+    bad.push(`timeLogged invalid (${String(d.timeLogged)})`);
+  }
+  num('latitude', -90, 90);
+  num('longitude', -180, 180);
+  num('gpsAccuracy', 0, 50000);
+  if (d.gpsSource !== 'gps' && d.gpsSource !== 'approximate') {
+    bad.push(`gpsSource invalid (${String(d.gpsSource)})`);
+  }
+  if (d.hasPhoto !== false) bad.push('hasPhoto must be false');
+  if (d.photoStorage !== 'pending_drive') bad.push('photoStorage must be pending_drive');
+  if ('transportationMode' in d) str('transportationMode', 2, 60);
+  if ('transportationRate' in d) num('transportationRate', 0, 50000);
+  if ('mealAllowance' in d) num('mealAllowance', 0, 50000);
+  if (d.verificationStatus !== 'submitted') bad.push('verificationStatus must be submitted');
+  if (d.adminNotes !== '') bad.push('adminNotes must be empty');
+  return bad;
+}
+
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity,
   preloadedDriveConfig?: DriveStorageConfig | null,
@@ -1304,21 +1419,10 @@ export async function uploadFieldActivityWithPhoto(
   const liveUid = liveUser.uid;
   const activityRef = doc(db, 'field_activities', activity.id);
 
-  // Fetch live worker profile from Firestore so workerName, employeeId, and department
-  // match firestore.rules identityMatches() verbatim (avoiding stale mobile cache or trim drift).
-  let liveWorker: WorkerProfile | null = null;
-  try {
-    const workerSnap = await withTimeout(
-      getDoc(doc(db, 'workers', liveUid)),
-      7000,
-      'Worker profile lookup'
-    );
-    if (workerSnap.exists()) {
-      liveWorker = workerSnap.data() as WorkerProfile;
-    }
-  } catch {
-    // Fall back to passed activity fields if offline/transient error
-  }
+  // Refresh stale ID token after mobile reconnect and read authoritative server profile
+  // so workerName, employeeId, and department match firestore.rules identityMatches().
+  await ensureFreshAuthForWrite();
+  let liveWorker: WorkerProfile | null = await readWorkerProfileAuthoritative(liveUid);
 
   const effectiveWorkerName = (
     liveWorker?.fullName && liveWorker.fullName.length >= 2
@@ -1466,11 +1570,43 @@ export async function uploadFieldActivityWithPhoto(
     }
 
     try {
-      await withTimeout(
-        setDoc(activityRef, pendingPayload),
-        12000,
-        'Saving field activity record'
-      );
+      try {
+        await withTimeout(
+          setDoc(activityRef, pendingPayload),
+          12000,
+          'Saving field activity record'
+        );
+      } catch (firstErr) {
+        const firstCode =
+          typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr
+            ? String((firstErr as { code?: unknown }).code || '').toLowerCase()
+            : '';
+        const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+        const wasDenied =
+          firstCode.includes('permission-denied') ||
+          firstMsg.includes('missing or insufficient permissions');
+        if (!wasDenied) throw firstErr;
+
+        // One automatic retry with force-refreshed token + server worker profile.
+        console.warn('field_activities create denied; retrying with fresh token + server profile');
+        await ensureFreshAuthForWrite(true);
+        const retryWorker = await readWorkerProfileAuthoritative(liveUid);
+        if (retryWorker) {
+          liveWorker = retryWorker;
+          pendingPayload.workerName = retryWorker.fullName.slice(0, 100);
+          pendingPayload.employeeId = retryWorker.employeeId.slice(0, 40);
+          if (retryWorker.department && retryWorker.department.length >= 2) {
+            pendingPayload.department = retryWorker.department.slice(0, 80);
+          } else {
+            delete pendingPayload.department;
+          }
+        }
+        await withTimeout(
+          setDoc(activityRef, pendingPayload),
+          12000,
+          'Saving field activity record (retry)'
+        );
+      }
       // Confirm the document is genuinely committed on the Firestore server (not only local cache)
       // before allowing any Google Drive upload to run.
       const verifySnap = await withTimeout(
@@ -1510,11 +1646,62 @@ export async function uploadFieldActivityWithPhoto(
             diagParts.push('department invalid');
           }
         }
-        if (diagParts.length > 0) {
-          throw new Error(
-            `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
-          );
+        try {
+          const tokenResult = await liveUser.getIdTokenResult(false);
+          if (tokenResult.claims.email_verified !== true) {
+            diagParts.push('sign-in token says email_verified=false (sign out and sign in again)');
+          }
+        } catch {
+          diagParts.push('could not read sign-in token');
         }
+        if (liveWorker) {
+          const sentDept = String(pendingPayload.department ?? '');
+          if (sentDept && sentDept !== liveWorker.department) {
+            diagParts.push('office on record does not match your profile');
+          }
+        }
+        const violations = findFieldActivityRuleViolations(pendingPayload);
+        if (violations.length > 0) {
+          diagParts.push(`record fields: ${violations.slice(0, 4).join(', ')}`);
+        }
+        let serverWorkerNote = 'worker: not readable';
+        try {
+          const ws = await withTimeout(
+            getDocFromServer(doc(db, 'workers', liveUid)),
+            6000,
+            'Worker re-check'
+          );
+          if (ws.exists()) {
+            const w = ws.data() as WorkerProfile;
+            serverWorkerNote =
+              `worker status=${w.status}, ` +
+              `name=${pendingPayload.workerName === w.fullName ? 'match' : 'MISMATCH'}, ` +
+              `empId=${pendingPayload.employeeId === w.employeeId ? 'match' : 'MISMATCH'}, ` +
+              `dept=${(pendingPayload.department ?? '') === w.department ? 'match' : 'MISMATCH'}`;
+          } else {
+            serverWorkerNote = `worker doc workers/${liveUid} not found on server`;
+          }
+        } catch (wErr) {
+          const c = (wErr as { code?: string })?.code || (wErr as Error)?.message || 'error';
+          serverWorkerNote = `worker re-check failed (${c})`;
+        }
+        let existsNote = 'activity doc: unknown';
+        try {
+          const as = await withTimeout(getDocFromServer(activityRef), 6000, 'Activity re-check');
+          existsNote = as.exists() ? 'activity doc ALREADY EXISTS on server' : 'activity doc does not exist yet';
+        } catch (aErr) {
+          const c = (aErr as { code?: string })?.code || 'error';
+          existsNote = `activity doc read ${c}`;
+        }
+        diagParts.push(serverWorkerNote);
+        diagParts.push(existsNote);
+        diagParts.push(`raw=${errCode || errMsg.slice(0, 60)}`);
+        diagParts.push(
+          `writing to project=${firebaseConfig.projectId}, database=${FIRESTORE_DATABASE_ID}`
+        );
+        throw new Error(
+          `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
+        );
       }
       handleFirestoreError(
         error,

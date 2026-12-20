@@ -136,12 +136,30 @@
     margin: 8mm;
   }
 
+  @page landscape-itinerary-form2 {
+    size: 13in 8.5in;
+    margin: 6mm;
+  }
+
   .print-landscape {
     page: landscape-plan;
   }
 
   .print-itinerary {
     page: landscape-itinerary;
+  }
+
+  .print-itinerary-form2 {
+    page: landscape-itinerary-form2;
+  }
+
+  .print-itinerary-form2 table {
+    font-size: 9px !important;
+  }
+
+  .print-itinerary-form2 tbody td {
+    padding-top: 1px !important;
+    padding-bottom: 1px !important;
   }
 
   body {
