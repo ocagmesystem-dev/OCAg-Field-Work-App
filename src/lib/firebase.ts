@@ -1685,6 +1685,9 @@ export async function uploadFieldActivityWithPhoto(
         diagParts.push(serverWorkerNote);
         diagParts.push(existsNote);
         diagParts.push(`raw=${errCode || errMsg.slice(0, 60)}`);
+        diagParts.push(
+          `writing to project=${firebaseConfig.projectId}, database=${FIRESTORE_DATABASE_ID}`
+        );
         if (diagParts.length > 0) {
           throw new Error(
             `Firestore denied saving this activity (${diagParts.join('; ')}). Photo was NOT uploaded to Google Drive.`
