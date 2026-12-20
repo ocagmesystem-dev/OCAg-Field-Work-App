@@ -658,6 +658,10 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
               uploadedCount++;
             } else if (outcome.recordSaved) {
               recordOnlyCount++;
+              // Record is in Firestore now; drop any stale error from an earlier failed attempt.
+              if (item.lastError) {
+                await updateQueuedActivityError(item.id, '');
+              }
             }
           } catch (err) {
             if (err instanceof DriveAuthRequiredError) {
