@@ -3,6 +3,7 @@ export type VerificationStatus = 'submitted' | 'verified' | 'flagged';
 export type GpsSource = 'gps' | 'approximate';
 export type AdminRole = 'main' | 'office_admin';
 export type PhotoStorageProvider =
+  | 'firestore'
   | 'pending_firebase'
   | 'firebase_storage'
   | 'pending_drive'

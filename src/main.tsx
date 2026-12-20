@@ -124,7 +124,7 @@ if (missingFirebaseVars.length > 0) {
         </ul>
         <p className="text-xs text-[#546353]">
           Also verify <code>VITE_FIREBASE_DATABASE_ID</code> is set to{' '}
-          <code>(default)</code> and your hosting URL is allowlisted in both
+          <code>{firebaseConfig.firestoreDatabaseId || '(default)'}</code> and your hosting URL is allowlisted in both
           Firebase Authentication and Google Cloud API key restrictions.
         </p>
       </div>

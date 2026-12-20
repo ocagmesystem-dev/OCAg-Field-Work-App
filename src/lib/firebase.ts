@@ -32,10 +32,8 @@ import {
 } from 'firebase/firestore';
 import {
   deleteObject,
-  getDownloadURL,
   getStorage,
   ref as storageRef,
-  uploadBytes,
 } from 'firebase/storage';
 import firebaseConfig from 'virtual:firebase-config';
 import {
@@ -1014,33 +1012,23 @@ export interface FieldActivityUploadOutcome {
   photoUploaded: boolean;
   photoFields?: {
     hasPhoto: true;
-    photoStorage: 'firebase_storage';
-    firebaseStoragePath: string;
-    firebasePhotoUrl: string;
+    photoStorage: 'firestore';
   };
 }
 
-function dataUrlToImageBlob(dataUrl: string): { blob: Blob; ext: 'jpg' | 'png' | 'webp' } {
-  const match = dataUrl.match(
-    /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i
-  );
-  if (!match) {
-    throw new Error('Invalid image format. Please capture or upload a JPG, PNG, or WEBP photo.');
+function normalizeJpegForFirestore(dataUrl: string): string {
+  const clean = dataUrl.trim();
+  if (!clean.startsWith('data:image/jpeg;base64,')) {
+    throw new Error(
+      'Invalid photo format. Please retake or upload a JPG/PNG/WEBP photo so it can be compressed for free Firestore storage.'
+    );
   }
-  const rawMime = match[1].toLowerCase();
-  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-  const ext: 'jpg' | 'png' | 'webp' =
-    mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
-  const cleanBase64 = match[2].replace(/\s+/g, '');
-  const binary = atob(cleanBase64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+  if (clean.length > 300000) {
+    throw new Error(
+      `Compressed photo is too large (${Math.round(clean.length / 1024)} KB, max 292 KB). Please retake the photo and try again.`
+    );
   }
-  if (bytes.byteLength === 0 || bytes.byteLength > 5 * 1024 * 1024) {
-    throw new Error('Photo must be smaller than 5 MB to upload to Firebase Storage.');
-  }
-  return { blob: new Blob([bytes], { type: mimeType }), ext };
+  return clean;
 }
 
 export async function deleteFirebaseActivityPhoto(
@@ -1182,28 +1170,6 @@ function findFieldActivityRuleViolations(d: Record<string, unknown>): string[] {
   return bad;
 }
 
-function formatFirebaseStorageError(err: unknown): string {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code?: unknown }).code || '').toLowerCase()
-      : '';
-  const msg = err instanceof Error ? err.message : String(err || '');
-
-  if (code.includes('unauthorized')) {
-    return 'Firebase Storage denied uploading this photo. Confirm Firebase Storage is enabled and storage.rules are published in Firebase Console.';
-  }
-  if (code.includes('bucket-not-found') || code.includes('project-not-found')) {
-    return 'Firebase Storage bucket is not initialized yet. Enable Storage in Firebase Console for this project.';
-  }
-  if (code.includes('quota-exceeded')) {
-    return 'Firebase Storage quota reached temporarily. Try again later or check your Firebase billing plan.';
-  }
-  if (code.includes('retry-limit-exceeded') || code.includes('canceled')) {
-    return 'Photo upload interrupted by weak signal. It stays queued and will retry automatically.';
-  }
-  return msg || 'Failed to upload photo to Firebase Storage.';
-}
-
 export async function uploadFieldActivityWithPhoto(
   activity: QueuedFieldActivity
 ): Promise<FieldActivityUploadOutcome> {
@@ -1291,22 +1257,23 @@ export async function uploadFieldActivityWithPhoto(
         'This activity ID belongs to a different user. Photo upload was skipped.'
       );
     }
-    // Idempotency: if photo is already linked in Firebase Storage (or legacy Drive), we are done.
-    if (
-      existingActivity.photoStorage === 'firebase_storage' &&
-      existingActivity.firebaseStoragePath &&
-      existingActivity.firebasePhotoUrl
-    ) {
+    // Idempotency: if photo is already saved in Firestore (or legacy Storage/Drive), we are done.
+    if (existingActivity.photoStorage === 'firestore' && existingActivity.hasPhoto) {
       return {
         recordSaved: true,
         photoUploaded: true,
         photoFields: {
           hasPhoto: true,
-          photoStorage: 'firebase_storage',
-          firebaseStoragePath: existingActivity.firebaseStoragePath,
-          firebasePhotoUrl: existingActivity.firebasePhotoUrl,
+          photoStorage: 'firestore',
         },
       };
+    }
+    if (
+      existingActivity.photoStorage === 'firebase_storage' &&
+      existingActivity.firebaseStoragePath &&
+      existingActivity.firebasePhotoUrl
+    ) {
+      return { recordSaved: true, photoUploaded: true };
     }
     if (
       existingActivity.photoStorage === 'google_drive' &&
@@ -1357,6 +1324,8 @@ export async function uploadFieldActivityWithPhoto(
       pendingPayload.mealAllowance = cleanMealAllowance;
     }
 
+    let failingStep = 'create-setDoc';
+    let createSucceeded = false;
     try {
       try {
         await withTimeout(
@@ -1364,6 +1333,7 @@ export async function uploadFieldActivityWithPhoto(
           12000,
           'Saving field activity record'
         );
+        createSucceeded = true;
       } catch (firstErr) {
         const firstCode =
           typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr
@@ -1376,6 +1346,7 @@ export async function uploadFieldActivityWithPhoto(
         if (!wasDenied) throw firstErr;
 
         // One automatic retry with force-refreshed token + server worker profile.
+        failingStep = 'create-retry';
         await ensureFreshAuthForWrite(true);
         const retryWorker = await readWorkerProfileAuthoritative(liveUid);
         if (retryWorker) {
@@ -1393,17 +1364,32 @@ export async function uploadFieldActivityWithPhoto(
           12000,
           'Saving field activity record (retry)'
         );
+        createSucceeded = true;
       }
 
-      const verifySnap = await withTimeout(
-        getDocFromServer(activityRef),
-        10000,
-        'Verifying field activity record'
-      );
-      if (!verifySnap.exists()) {
-        throw new Error(
-          'Field activity record was not confirmed in Firestore. Photo upload was skipped.'
+      failingStep = 'verify-read';
+      try {
+        const verifySnap = await withTimeout(
+          getDocFromServer(activityRef),
+          10000,
+          'Verifying field activity record'
         );
+        if (!verifySnap.exists()) {
+          throw new Error(
+            `Field activity record (${activity.id}) was not confirmed in Firestore. Photo upload was skipped.`
+          );
+        }
+      } catch (verifyErr) {
+        const verifyCode =
+          typeof verifyErr === 'object' && verifyErr !== null && 'code' in verifyErr
+            ? String((verifyErr as { code?: unknown }).code || '').toLowerCase()
+            : '';
+        // If setDoc itself already resolved on the server, don't misreport a brief read-after-write miss as a denied write.
+        if (createSucceeded && verifyCode.includes('permission-denied')) {
+          console.warn(`verify-read returned permission-denied right after setDoc for ${activity.id}; continuing.`);
+        } else {
+          throw verifyErr;
+        }
       }
     } catch (error) {
       const errCode =
@@ -1417,6 +1403,9 @@ export async function uploadFieldActivityWithPhoto(
 
       if (isPermissionDenied) {
         const diagParts: string[] = [];
+        diagParts.push(`doc=field_activities/${activity.id}`);
+        diagParts.push(`photoId=${activity.photoId}`);
+        diagParts.push(`step=${failingStep}`);
         if (!liveUser.emailVerified) diagParts.push('email not verified');
         if (!liveWorker) {
           diagParts.push(`no workers/${liveUid} profile in ${FIRESTORE_DATABASE_ID}`);
@@ -1479,7 +1468,7 @@ export async function uploadFieldActivityWithPhoto(
           const c = (aErr as { code?: string })?.code || 'error';
           existsNote = `activity doc read ${c}`;
         }
-        const sentKeys = Object.keys(pendingPayload).sort().join(',');
+        const sentKeys = Object.keys(pendingPayload).sort().join(', ');
         diagParts.push(`keys=[${sentKeys}]`);
         diagParts.push(serverWorkerNote);
         diagParts.push(existsNote);
@@ -1510,51 +1499,58 @@ export async function uploadFieldActivityWithPhoto(
     }
   }
 
-  // PHASE 2: Upload JPEG photo directly to Firebase Cloud Storage.
+  // PHASE 2: Save compressed GPS-watermarked JPEG photo into free Firestore activity_photos/{photoId}.
   const ownerUid = existingActivity?.workerId || liveUid;
-  const { blob, ext } = dataUrlToImageBlob(activity.imageData);
-  const firebaseStoragePath = `field_photos/${ownerUid}/${activity.id}.${ext}`;
-  const fileRef = storageRef(storage, firebaseStoragePath);
+  const targetPhotoId = (existingActivity?.photoId || activity.photoId).trim();
+  const safeImageData = normalizeJpegForFirestore(activity.imageData);
+  const safeCapturedAtIso = (activity.capturedAtIso || new Date().toISOString()).slice(
+    0,
+    40
+  );
+  const photoRef = doc(db, 'activity_photos', targetPhotoId);
 
-  let firebasePhotoUrl = '';
+  let photoAlreadyExists = false;
   try {
-    await withTimeout(
-      uploadBytes(fileRef, blob, {
-        contentType: blob.type,
-        customMetadata: {
+    const existingPhotoSnap = await withTimeout(
+      getDocFromServer(photoRef),
+      8000,
+      'Checking saved activity photo'
+    );
+    photoAlreadyExists = existingPhotoSnap.exists();
+  } catch {
+    // Proceed to write; server will enforce rules
+  }
+
+  if (!photoAlreadyExists) {
+    try {
+      await withTimeout(
+        setDoc(photoRef, {
+          id: targetPhotoId,
           activityId: activity.id,
           workerId: ownerUid,
           barangay: safeBarangay,
-          activityDate: safeActivityDate,
-        },
-      }),
-      35000,
-      'Uploading photo to Firebase Storage'
-    );
-    firebasePhotoUrl = await withTimeout(
-      getDownloadURL(fileRef),
-      15000,
-      'Getting Firebase Storage photo URL'
-    );
-  } catch (storageErr) {
-    throw new Error(formatFirebaseStorageError(storageErr));
+          latitude: safeLat,
+          longitude: safeLng,
+          capturedAtIso: safeCapturedAtIso,
+          imageData: safeImageData,
+          createdAt: serverTimestamp(),
+        }),
+        20000,
+        'Saving photo to Firestore'
+      );
+    } catch (photoErr) {
+      handleFirestoreError(
+        photoErr,
+        OperationType.CREATE,
+        `activity_photos/${targetPhotoId}`
+      );
+    }
   }
 
-  if (
-    !firebasePhotoUrl ||
-    !/^https:\/\/(firebasestorage\.googleapis\.com|storage\.googleapis\.com)\//.test(
-      firebasePhotoUrl
-    )
-  ) {
-    throw new Error('Firebase Storage did not return a valid photo URL.');
-  }
-
-  // PHASE 3: Save the Firebase Storage path & download URL on field_activities/{id}.
+  // PHASE 3: Mark field_activities/{id} as having its compressed photo stored in Firestore.
   const photoFields: NonNullable<FieldActivityUploadOutcome['photoFields']> = {
     hasPhoto: true,
-    photoStorage: 'firebase_storage',
-    firebaseStoragePath,
-    firebasePhotoUrl,
+    photoStorage: 'firestore',
   };
 
   try {
@@ -1564,7 +1560,7 @@ export async function uploadFieldActivityWithPhoto(
         updatedAt: serverTimestamp(),
       }),
       20000,
-      'Linking Firebase Storage photo to field activity'
+      'Linking Firestore photo to field activity'
     );
   } catch (error) {
     try {
@@ -1577,9 +1573,9 @@ export async function uploadFieldActivityWithPhoto(
       const baseMsg =
         wrappedErr instanceof Error
           ? wrappedErr.message
-          : 'Failed to link Firebase Storage photo in Firestore.';
+          : 'Failed to link saved photo in Firestore.';
       throw new Error(
-        `Photo uploaded to Firebase Storage, but linking to Field Activities failed: ${baseMsg}`
+        `Photo saved in Firestore, but linking to Field Activities failed: ${baseMsg}`
       );
     }
   }

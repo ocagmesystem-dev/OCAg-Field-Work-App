@@ -1334,15 +1334,15 @@ export const FieldWorkFormModal: React.FC<FieldWorkFormModalProps> = ({
             )}
           </div>
 
-          {/* Firebase Cloud Storage Status */}
+          {/* Free Firebase Photo Storage Status */}
           {isOnline && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-950 space-y-1">
               <div className="font-semibold flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                Firebase Cloud Storage Ready
+                Free Firebase Storage Ready
               </div>
               <p className="text-[11px] opacity-90">
-                Your GPS-stamped photo uploads directly to Firebase Cloud Storage and links securely to this field activity record.
+                Your GPS-stamped photo is compressed automatically and saved directly to your free Firebase Firestore database.
               </p>
             </div>
           )}

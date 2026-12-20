@@ -227,13 +227,14 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     }
   }, [uid, isOfflineSession, refreshingCloud]);
 
-  // Clear a queued activity only once its Firestore record has a stored photo URL (Firebase Storage or legacy Drive).
+  // Clear a queued activity only once its Firestore record confirms the photo is stored.
   useEffect(() => {
     if (queuedItems.length === 0 || cloudActivities.length === 0) return;
     const fullySyncedIds = new Set(
       cloudActivities
         .filter(
           (a) =>
+            (a.photoStorage === 'firestore' && a.hasPhoto) ||
             (a.photoStorage === 'firebase_storage' && Boolean(a.firebasePhotoUrl)) ||
             (a.photoStorage === 'google_drive' && Boolean(a.driveFileId))
         )
@@ -296,6 +297,28 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
             `${a.activityDate} ${a.timeLogged}`
           )
         );
+        const confirmedPendingIds = snap.docs
+          .filter((d) => {
+            if (d.metadata.hasPendingWrites) return false;
+            const data = d.data() as Partial<FieldActivity>;
+            return (
+              data.photoStorage === 'pending_firebase' ||
+              data.photoStorage === 'pending_drive'
+            );
+          })
+          .map((d) => d.id);
+        setSavedRecordIds((prev) => {
+          let changed = prev.size !== confirmedPendingIds.length;
+          if (!changed) {
+            for (const id of confirmedPendingIds) {
+              if (!prev.has(id)) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          return changed ? new Set(confirmedPendingIds) : prev;
+        });
         setCloudActivities(list);
         saveCachedWorkerActivities(uid, list);
         setLoadingActivities(false);
@@ -388,29 +411,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     return unsubPlans;
   }, [uid, workerProfile, isOfflineSession, onFirestorePermissionDenied]);
 
-  // Remember saved pending photo IDs so a brief list reload doesn't flash stale errors
+  // Track only server-confirmed pending activity IDs so rejected local cache writes never show "Record Saved"
   const [savedRecordIds, setSavedRecordIds] = useState<Set<string>>(() => new Set());
-  useEffect(() => {
-    const ids = cloudActivities
-      .filter(
-        (a) =>
-          a.photoStorage === 'pending_firebase' ||
-          a.photoStorage === 'pending_drive'
-      )
-      .map((a) => a.id);
-    if (ids.length === 0) return;
-    setSavedRecordIds((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (!next.has(id)) {
-          next.add(id);
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [cloudActivities]);
 
   const nextTryRef = useRef<Record<string, { at: number; fails: number }>>({});
 
@@ -618,7 +620,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
         if (outcome.photoUploaded) {
           applySyncedPhotoFields(item.id, outcome.photoFields);
           setSyncMessage(
-            'Record saved in Field Activities and photo uploaded to Firebase Cloud Storage.'
+            'Record and compressed photo saved to Firebase (free tier).'
           );
           setActiveTab('activities');
           return;
@@ -636,7 +638,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
     setSyncMessage(
       immediateErrorMessage
         ? `Saved to queue for auto-retry. ${immediateErrorMessage}`
-        : 'Saved to offline queue. It will upload to Firestore and Firebase Cloud Storage automatically when connected.'
+        : 'Saved to offline queue. It will upload to Firebase automatically when connected.'
     );
     setActiveTab('activities');
   };
@@ -1191,13 +1193,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                     <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
                       {queuedItems.map((item) => {
                         const savedPendingPhoto =
-                          savedRecordIds.has(item.id) ||
-                          cloudActivities.some(
-                            (a) =>
-                              a.id === item.id &&
-                              (a.photoStorage === 'pending_firebase' ||
-                                a.photoStorage === 'pending_drive')
-                          );
+                          !item.lastError?.toLowerCase().includes('denied saving this activity') &&
+                          savedRecordIds.has(item.id);
                         return (
                         <div
                           key={item.id}
@@ -1219,11 +1216,11 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                             </div>
                             {savedPendingPhoto && !item.lastError && (
                               <div className="text-xs text-[#145318] mt-1">
-                                Record is saved in Firestore. Photo is queued to upload to Firebase Cloud Storage automatically.
+                                Record is saved in Firebase. Compressed photo is queued to sync automatically.
                               </div>
                             )}
                             {item.lastError && (
-                              <div className="text-xs text-red-700 mt-1">
+                              <div className="text-xs text-red-700 mt-1 break-words [overflow-wrap:anywhere]">
                                 Last sync error
                                 {item.lastErrorAtIso
                                   ? ` (${new Date(item.lastErrorAtIso).toLocaleTimeString([], {
@@ -1363,7 +1360,8 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-3 shrink-0">
-                            {act.firebasePhotoUrl ||
+                            {(act.photoStorage === 'firestore' && act.hasPhoto) ||
+                            act.firebasePhotoUrl ||
                             act.driveWebViewLink ||
                             (act.photoStorage === 'google_drive' &&
                               Boolean(act.driveFileId)) ? (

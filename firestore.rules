@@ -114,6 +114,12 @@ service cloud.firestore {
         !('firebasePhotoUrl' in data);
     }
 
+    function activityHasFirestorePhoto(data) {
+      return data.hasPhoto == true &&
+        'photoStorage' in data &&
+        data.photoStorage == 'firestore';
+    }
+
     function activityHasFirebasePhotoLink(data) {
       return data.hasPhoto == true &&
         'photoStorage' in data &&
@@ -237,7 +243,7 @@ service cloud.firestore {
         data.gpsSource in ['gps', 'approximate'] &&
         data.photoId is string && isValidId(data.photoId) &&
         data.hasPhoto is bool &&
-        data.photoStorage in ['pending_firebase', 'firebase_storage', 'pending_drive', 'google_drive'] &&
+        data.photoStorage in ['firestore', 'pending_firebase', 'firebase_storage', 'pending_drive', 'google_drive'] &&
         (!('firebaseStoragePath' in data) || (data.firebaseStoragePath is string && data.firebaseStoragePath.size() >= 5 && data.firebaseStoragePath.size() <= 300 && data.firebaseStoragePath.matches('^field_photos/[a-zA-Z0-9_\\-]+/[a-zA-Z0-9_\\-]+\\.(jpg|jpeg|png|webp)$'))) &&
         (!('firebasePhotoUrl' in data) || (data.firebasePhotoUrl is string && data.firebasePhotoUrl.size() >= 20 && data.firebasePhotoUrl.size() <= 1000 && data.firebasePhotoUrl.matches('^https://(firebasestorage\\.googleapis\\.com|storage\\.googleapis\\.com)/.*'))) &&
         (!('driveFolderId' in data) || (data.driveFolderId is string && isValidId(data.driveFolderId))) &&
@@ -249,6 +255,7 @@ service cloud.firestore {
         (!('transportationRate' in data) || (data.transportationRate is number && data.transportationRate >= 0 && data.transportationRate <= 50000)) &&
         (!('mealAllowance' in data) || (data.mealAllowance is number && data.mealAllowance >= 0 && data.mealAllowance <= 50000)) &&
         (
+          activityHasFirestorePhoto(data) ||
           activityHasPendingFirebasePhoto(data) ||
           activityHasFirebasePhotoLink(data) ||
           activityHasPendingDrivePhoto(data) ||
@@ -564,11 +571,23 @@ service cloud.firestore {
             isMainAdmin() &&
             (!('photoStorage' in existing()) || existing().photoStorage in ['pending_firebase', 'pending_drive']) &&
             (!('firebasePhotoUrl' in existing()) || existing().firebasePhotoUrl == null || existing().firebasePhotoUrl == '') &&
-            incoming().photoStorage == 'firebase_storage' &&
-            activityHasFirebasePhotoLink(incoming()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'hasPhoto', 'photoStorage', 'firebaseStoragePath', 'firebasePhotoUrl', 'updatedAt'
-            ])
+            (
+              (
+                incoming().photoStorage == 'firestore' &&
+                activityHasFirestorePhoto(incoming()) &&
+                exists(/databases/$(database)/documents/activity_photos/$(existing().photoId)) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'hasPhoto', 'photoStorage', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().photoStorage == 'firebase_storage' &&
+                activityHasFirebasePhotoLink(incoming()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'hasPhoto', 'photoStorage', 'firebaseStoragePath', 'firebasePhotoUrl', 'updatedAt'
+                ])
+              )
+            )
           ) ||
           (
             isOfficeAdmin() &&
@@ -589,13 +608,25 @@ service cloud.firestore {
             ) &&
             (!('photoStorage' in existing()) || existing().photoStorage in ['pending_firebase', 'pending_drive']) &&
             (!('firebasePhotoUrl' in existing()) || existing().firebasePhotoUrl == null || existing().firebasePhotoUrl == '') &&
-            incoming().photoStorage == 'firebase_storage' &&
-            activityHasFirebasePhotoLink(incoming()) &&
             incoming().verificationStatus == existing().verificationStatus &&
             incoming().adminNotes == existing().adminNotes &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'hasPhoto', 'photoStorage', 'firebaseStoragePath', 'firebasePhotoUrl', 'updatedAt'
-            ])
+            (
+              (
+                incoming().photoStorage == 'firestore' &&
+                activityHasFirestorePhoto(incoming()) &&
+                exists(/databases/$(database)/documents/activity_photos/$(existing().photoId)) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'hasPhoto', 'photoStorage', 'updatedAt'
+                ])
+              ) ||
+              (
+                incoming().photoStorage == 'firebase_storage' &&
+                activityHasFirebasePhotoLink(incoming()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'hasPhoto', 'photoStorage', 'firebaseStoragePath', 'firebasePhotoUrl', 'updatedAt'
+                ])
+              )
+            )
           ) ||
           (
             isApprovedWorker() &&
@@ -623,16 +654,33 @@ service cloud.firestore {
       ) && isValidId(activityId);
     }
 
-    // Deprecated Activity Photos collection — photo binaries are stored in Firebase Cloud Storage
-    // (field_photos/{workerId}/{activityId}.jpg) rather than inside Firestore documents.
+    // Free Spark-tier Activity Photos collection — stores compressed GPS-stamped JPEGs
+    // (<= 300 KB base64) separately from field_activities so list queries stay lightweight.
     match /activity_photos/{photoId} {
       allow get: if isSignedIn() && isValidId(photoId) && (
         isMainAdmin() ||
         (resource != null && existing().workerId == request.auth.uid) ||
+        (resource != null && isMyLegacyWorkerId(existing().workerId)) ||
         (resource != null && isOfficeAdmin() && photoBelongsToOffice(existing(), myAdminOffice()))
       );
       allow list: if isMainAdmin();
-      allow create: if false;
+      allow create: if isVerifiedUser() && isValidId(photoId) &&
+        isValidActivityPhoto(incoming(), photoId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/field_activities/$(incoming().activityId)) &&
+        incoming().workerId == get(/databases/$(database)/documents/field_activities/$(incoming().activityId)).data.workerId &&
+        incoming().id == get(/databases/$(database)/documents/field_activities/$(incoming().activityId)).data.photoId &&
+        (
+          isMainAdmin() ||
+          (
+            (isOfficeAdmin() || isApprovedWorker()) &&
+            (
+              incoming().workerId == request.auth.uid ||
+              isMyLegacyWorkerId(incoming().workerId) ||
+              (isOfficeAdmin() && photoBelongsToOffice(incoming(), myAdminOffice()))
+            )
+          )
+        );
       allow update: if false;
       allow delete: if (
         isMainAdmin() ||

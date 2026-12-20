@@ -249,12 +249,27 @@ function drawGpsWatermarkAndExport(
     barY + 10 + titleSize + monoSize + 12
   );
 
-  // Compress cleanly under 260KB for reliable Firestore & IndexedDB storage
+  // Compress cleanly under 260KB for free Firestore activity_photos & IndexedDB storage
   let quality = 0.72;
   let dataUrl = canvas.toDataURL('image/jpeg', quality);
   while (dataUrl.length > 260000 && quality > 0.35) {
     quality -= 0.08;
     dataUrl = canvas.toDataURL('image/jpeg', quality);
+  }
+  let targetCanvas: HTMLCanvasElement = canvas;
+  let shrinkAttempts = 0;
+  while (dataUrl.length > 280000 && shrinkAttempts < 3) {
+    shrinkAttempts++;
+    const nextW = Math.max(320, Math.round(targetCanvas.width * 0.78));
+    const nextH = Math.max(240, Math.round(targetCanvas.height * 0.78));
+    const nextCanvas = document.createElement('canvas');
+    nextCanvas.width = nextW;
+    nextCanvas.height = nextH;
+    const nextCtx = nextCanvas.getContext('2d');
+    if (!nextCtx) break;
+    nextCtx.drawImage(targetCanvas, 0, 0, nextW, nextH);
+    targetCanvas = nextCanvas;
+    dataUrl = targetCanvas.toDataURL('image/jpeg', 0.48);
   }
   return dataUrl;
 }

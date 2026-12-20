@@ -942,8 +942,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         a.gpsSource,
         a.photoId,
         a.hasPhoto ? 'true' : 'false',
-        a.photoStorage || 'firebase_storage',
-        a.firebaseStoragePath || a.driveFilePath || '',
+        a.photoStorage || 'firestore',
+        a.firebaseStoragePath ||
+          a.driveFilePath ||
+          (a.photoStorage === 'firestore' ? `activity_photos/${a.photoId}` : ''),
         a.firebasePhotoUrl || a.driveWebViewLink || '',
         a.verificationStatus,
         a.adminNotes || '',
@@ -1625,7 +1627,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                   act.photoStorage === 'pending_drive' ? (
                                   <span
                                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E9CA79] bg-[#FEF9E7] text-[#784905] font-medium"
-                                    title="Activity recorded in Firestore; photo is queued for upload to Firebase Cloud Storage."
+                                    title="Activity recorded in Firebase; compressed photo is queued for sync."
                                   >
                                     Photo Pending
                                   </span>

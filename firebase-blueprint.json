@@ -249,7 +249,7 @@
         },
         "photoStorage": {
           "type": "string",
-          "enum": ["pending_firebase", "firebase_storage", "pending_drive", "google_drive"]
+          "enum": ["firestore", "pending_firebase", "firebase_storage", "pending_drive", "google_drive"]
         },
         "firebaseStoragePath": {
           "type": "string",
@@ -566,11 +566,11 @@
     },
     "/field_activities/{activityId}": {
       "schema": { "$ref": "#/entities/FieldActivity" },
-      "description": "Stores geotagged field work activity logs with Firebase Cloud Storage photo URLs (no binary photos stored in Firestore)."
+      "description": "Stores lightweight geotagged field work activity records; compressed photo bytes live in activity_photos/{photoId}."
     },
     "/activity_photos/{photoId}": {
       "schema": { "$ref": "#/entities/ActivityPhoto" },
-      "description": "Deprecated legacy photo collection; writes are permanently disabled so all photos live in Firebase Cloud Storage."
+      "description": "Stores compressed GPS-stamped JPEG photos (<= 300 KB base64) separately on the free Firestore tier so list queries stay small and fast."
     },
     "/field_work_plans/{planId}": {
       "schema": { "$ref": "#/entities/FieldWorkPlan" },

@@ -1,6 +1,6 @@
 {
   "firestore": {
-    "database": "(default)",
+    "database": "ai-studio-ocagfieldworkapp-d6be5859-39e4-473b-99b0-df961f5bc2f3",
     "rules": "firestore.rules"
   },
   "storage": {

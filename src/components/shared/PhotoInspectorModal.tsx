@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   Flag,
   Image as ImageIcon,
@@ -67,28 +68,39 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
   onClose,
   onUpdated,
 }) => {
+  const isFirestoreStored = activity.photoStorage === 'firestore';
+
   const firebasePhotoUrl = getSafeFirebasePhotoUrl(activity.firebasePhotoUrl);
   const isFirebaseStored =
-    Boolean(firebasePhotoUrl) || activity.photoStorage === 'firebase_storage';
+    !isFirestoreStored &&
+    (Boolean(firebasePhotoUrl) || activity.photoStorage === 'firebase_storage');
 
   const legacyDriveCandidates = useMemo(
     () =>
-      offlineImageData || firebasePhotoUrl
+      offlineImageData || isFirestoreStored || firebasePhotoUrl
         ? []
         : getLegacyDriveImageCandidates(
             activity.driveFileId,
             activity.driveImageUrl
           ),
-    [offlineImageData, firebasePhotoUrl, activity.driveFileId, activity.driveImageUrl]
+    [
+      offlineImageData,
+      isFirestoreStored,
+      firebasePhotoUrl,
+      activity.driveFileId,
+      activity.driveImageUrl,
+    ]
   );
 
   const isLegacyDriveStored =
+    !isFirestoreStored &&
     !isFirebaseStored &&
     (Boolean(activity.driveFileId || activity.driveWebViewLink) ||
       activity.photoStorage === 'google_drive');
 
   const isPendingUpload =
     !offlineImageData &&
+    !isFirestoreStored &&
     !isFirebaseStored &&
     !isLegacyDriveStored &&
     (activity.photoStorage === 'pending_firebase' ||
@@ -243,7 +255,7 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
               <div className="text-center py-12 px-4 text-slate-300 text-sm space-y-2">
                 <p>
                   {isPendingUpload
-                    ? 'Record saved in Field Activities. Photo is queued on the worker device and pending upload to Firebase Cloud Storage.'
+                    ? 'Record saved in Field Activities. Compressed photo is queued on the worker device and pending sync to Firebase.'
                     : errorMsg || 'No photo attached to this record.'}
                 </p>
                 {safeLegacyViewLink && (
@@ -260,6 +272,30 @@ export const PhotoInspectorModal: React.FC<PhotoInspectorModalProps> = ({
               </div>
             )}
           </div>
+
+          {!offlineImageData && localOrLegacyDocSrc && (
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0 flex items-start gap-2.5">
+                <ImageIcon className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-emerald-950">
+                    Stored in Firebase (Free Firestore Tier)
+                  </div>
+                  <div className="text-[11px] font-mono text-emerald-800 truncate">
+                    activity_photos/{activity.photoId}
+                  </div>
+                </div>
+              </div>
+              <a
+                href={localOrLegacyDocSrc}
+                download={`Brgy_${activity.barangay.replace(/\s+/g, '_')}_${activity.activityDate}_${activity.timeLogged.replace(':', '')}.jpg`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-xs font-semibold text-emerald-900 hover:bg-emerald-100/70 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Photo
+              </a>
+            </div>
+          )}
 
           {!offlineImageData && isFirebaseStored && (
             <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
