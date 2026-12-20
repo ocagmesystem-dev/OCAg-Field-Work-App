@@ -1297,12 +1297,20 @@ export interface FieldActivityUploadOutcome {
  * claims (e.g. email_verified), and Firestore may attach it to the first write before a refresh.
  * Force a token refresh and re-enable the Firestore network before any queued write.
  */
-async function ensureFreshAuthForWrite(): Promise<void> {
+async function ensureFreshAuthForWrite(force = false): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   try {
-    await withTimeout(user.getIdToken(true), 8000, 'Auth token refresh');
+    // Only hit the network when the token is stale (>40 min) or a retry demands it.
+    let stale = force;
+    if (!stale) {
+      const tr = await withTimeout(user.getIdTokenResult(false), 5000, 'Auth token check');
+      stale = Date.now() - Date.parse(tr.issuedAtTime) > 40 * 60 * 1000;
+    }
+    if (stale) {
+      await withTimeout(user.getIdToken(true), 8000, 'Auth token refresh');
+    }
   } catch {
     // Keep going; the write will surface a clear error if the token is truly unusable
   }
@@ -1575,7 +1583,7 @@ export async function uploadFieldActivityWithPhoto(
         // One automatic retry: force-refresh the token (fresh claims) and re-read the worker
         // profile from the server, then rebuild the identity fields the rules compare against.
         console.warn('field_activities create denied; retrying with fresh token + server profile');
-        await ensureFreshAuthForWrite();
+        await ensureFreshAuthForWrite(true);
         const retryWorker = await readWorkerProfileAuthoritative(liveUid);
         if (retryWorker) {
           liveWorker = retryWorker;
