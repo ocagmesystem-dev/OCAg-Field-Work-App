@@ -583,7 +583,30 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
   }, [uid, workerProfile, isOfflineSession, onFirestorePermissionDenied]);
 
   // Automatic Upload Engine when internet is connected
-  const syncPendingQueue = useCallback(async () => {
+  // Remember which queued entries are already saved in Firestore, so a brief reload of the
+  // live list cannot flip the card back to "Queued Offline" with an old error.
+  const [savedRecordIds, setSavedRecordIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    const ids = cloudActivities
+      .filter((a) => a.photoStorage === 'pending_drive')
+      .map((a) => a.id);
+    if (ids.length === 0) return;
+    setSavedRecordIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [cloudActivities]);
+
+  const nextTryRef = useRef<Record<string, { at: number; fails: number }>>({});
+  const syncPendingQueue = useCallback(async (manualArg?: unknown) => {
+    const manual = manualArg === true;
     const liveOnline = typeof navigator === 'undefined' || navigator.onLine;
     if (!isEffectivelyOnline || !liveOnline || syncInFlightRef.current) return;
     if (!auth.currentUser) return;
@@ -593,7 +616,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
 
     syncInFlightRef.current = true;
     try {
-      const items = await getQueuedActivities(uid);
+      const allItems = await getQueuedActivities(uid);
+      // Entries that just failed or are only waiting on Google Drive are retried with
+      // a back-off, so the screen is not redrawn and the network not hit every 15 seconds.
+      const nowMs = Date.now();
+      const items = manual
+        ? allItems
+        : allItems.filter((i) => (nextTryRef.current[i.id]?.at ?? 0) <= nowMs);
       const queuedPlansList = getPendingPlans(uid);
       if (items.length === 0 && queuedPlansList.length === 0) {
         return;
@@ -655,9 +684,12 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
             if (outcome.photoUploaded) {
               applySyncedDriveFields(item.id, outcome.driveFields);
               await removeQueuedActivity(item.id);
+              delete nextTryRef.current[item.id];
               uploadedCount++;
             } else if (outcome.recordSaved) {
               recordOnlyCount++;
+              // Record is safe; only Drive is pending, so check again in a minute.
+              nextTryRef.current[item.id] = { at: Date.now() + 60000, fails: 0 };
               // Record is in Firestore now; drop any stale error from an earlier failed attempt.
               if (item.lastError) {
                 await updateQueuedActivityError(item.id, '');
@@ -676,6 +708,14 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
             }
             const msg = err instanceof Error ? err.message : 'Upload failed';
             lastUploadError = msg;
+            {
+              const prevFails = nextTryRef.current[item.id]?.fails ?? 0;
+              const fails = prevFails + 1;
+              nextTryRef.current[item.id] = {
+                at: Date.now() + Math.min(300000, 20000 * 2 ** (fails - 1)),
+                fails,
+              };
+            }
             await updateQueuedActivityError(item.id, msg);
             const lowerMsg = msg.toLowerCase();
             if (
@@ -1429,7 +1469,7 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                           syncing ||
                           queuedItems.length === 0
                         }
-                        onClick={syncPendingQueue}
+                        onClick={() => void syncPendingQueue(true)}
                         className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#0C3B1A] text-white text-xs font-semibold hover:bg-[#166B1A] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
                       >
                         <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
@@ -1526,11 +1566,13 @@ export const WorkerPortal: React.FC<WorkerPortalProps> = ({
                   ) : (
                     <div className="divide-y divide-[#E9CA79]/60 border border-[#E9CA79] rounded-xl bg-[#FEF9E7]/70 overflow-hidden">
                       {queuedItems.map((item) => {
-                        const savedPendingDrive = cloudActivities.some(
-                          (a) =>
-                            a.id === item.id &&
-                            a.photoStorage === 'pending_drive'
-                        );
+                        const savedPendingDrive =
+                          savedRecordIds.has(item.id) ||
+                          cloudActivities.some(
+                            (a) =>
+                              a.id === item.id &&
+                              a.photoStorage === 'pending_drive'
+                          );
                         return (
                         <div
                           key={item.id}
